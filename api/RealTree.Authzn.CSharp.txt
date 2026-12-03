@@ -254,6 +254,8 @@ sealed class RealTree.Authzn.CSharp.PermissionPattern : IEquatable<RealTree.Auth
   method public RealTree.Authzn.CSharp.PermissionPattern <Clone>$()
   method public bool Covers(RealTree.Authzn.CSharp.Permission permission)
   method public bool Equals(RealTree.Authzn.CSharp.PermissionPattern? other)
+  method public bool MatchesResourcePrefix(string resourcePrefix)
+  method public bool Overlaps(RealTree.Authzn.CSharp.PermissionPattern other)
   method public override bool Equals(object? obj)
   method public override int GetHashCode()
   method public override string ToString()

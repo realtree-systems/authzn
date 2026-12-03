@@ -116,4 +116,37 @@ public class ContainerStoreAndGrantRevocationTests
         Assert.Throws<InvalidOperationException>(() => auth.RevokeGrant("reader", key, "admin"));
         Assert.Throws<InvalidOperationException>(() => auth.ReinstateGrant("reader", key));
     }
+
+    [Fact]
+    public async Task AddRole_preserves_per_grant_revocations_and_Build_rejects_mixed_custom_stores()
+    {
+        var auth = new AuthorizationBuilder()
+            .AddRole("ops", "Ops", r => r.GrantEverywhere("docs:read").GrantEverywhere("docs:write"))
+            .Assign("alice", "ops")
+            .Build();
+
+        var readKey = Role.Define("ops", "Ops", r => r.GrantEverywhere("docs:read")).Grants[0].Key;
+        auth.RevokeGrant("ops", readKey, "security");
+
+        auth.AddRole("ops", "Ops", r => r
+            .GrantEverywhere("docs:read")
+            .GrantEverywhere("docs:write")
+            .GrantEverywhere("metrics:read"));
+
+        Assert.Equal(new AuthorizationDecision.Denied(DenyReason.GrantNotActive), await auth.AuthorizeAsync("alice", "docs:read"));
+        Assert.True((await auth.AuthorizeAsync("alice", "metrics:read")).IsAllowed);
+
+        var dir = new Directory();
+        Assert.Throws<InvalidOperationException>(() =>
+            new AuthorizationBuilder()
+                .AddRole("r", "R", r => r.GrantEverywhere("docs:read"))
+                .UseRoleStore(new DirectoryRoleStore(dir))
+                .Build());
+
+        Assert.Throws<InvalidOperationException>(() =>
+            new AuthorizationBuilder()
+                .Revoke("alice", "reader")
+                .UseAssignmentStore(new DirectoryAssignmentStore(dir))
+                .Build());
+    }
 }

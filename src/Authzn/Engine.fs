@@ -24,16 +24,30 @@ module AuthorizationRequest =
     /// Creates a new authorization request for the given principal and permission,
     /// with empty scope and attributes.
     let create principal permission =
+        PrincipalId.validate (nameof principal) principal
+
+        if isNull (box permission) then
+            nullArg (nameof permission)
+
         { Principal = principal
           Permission = permission
           Scope = Map.empty
           Attributes = Map.empty }
 
     /// Replaces the request's scope bag.
-    let withScope (scope: ScopeBag) (request: AuthorizationRequest) = { request with Scope = scope }
+    let withScope (scope: ScopeBag) (request: AuthorizationRequest) =
+        Names.checkScopeBag (nameof scope) scope
+        { request with Scope = scope }
 
     /// Replaces the request's attribute bag, which is passed to grant conditions.
     let withAttributes (attributes: AttributeBag) (request: AuthorizationRequest) =
+        if isNull (box attributes) then
+            nullArg (nameof attributes)
+
+        for KeyValue(key, _) in attributes do
+            if isNull key then
+                invalidArg (nameof attributes) "An attribute key cannot be null."
+
         { request with Attributes = attributes }
 
 /// The stores, scope resolver and clock that the Engine functions evaluate against. Create one
@@ -114,8 +128,19 @@ module Engine =
         (request: AuthorizationRequest)
         : Task<AuthorizationDecision> =
         task {
-            let! assignments =
+            if isNull (box request) then
+                nullArg (nameof request)
+
+            PrincipalId.validate (nameof request) request.Principal
+            Names.checkScopeBag (nameof request) request.Scope
+
+            let! rawAssignments =
                 engine.AssignmentStore.GetAssignmentsForPrincipalAsync(request.Principal, cancellationToken)
+
+            // Guard against a custom store (e.g. a case-insensitive or trailing-space-insensitive SQL
+            // collation) returning rows whose PrincipalId is not ordinally equal to request.Principal.
+            let assignments =
+                rawAssignments |> List.filter (fun a -> not (isNull (box a)) && a.Principal = request.Principal)
 
             if assignments.IsEmpty then
                 return Denied DenyReason.NoAssignments
@@ -128,42 +153,64 @@ module Engine =
                 else
                     let mutable allowed: AuthorizationDecision option = None
                     let mutable conditionFailed = false
-                    let mutable inactiveScopeMatch = false
                     let mutable permissionMatch = false
+                    let inactiveGrants = ResizeArray<PermissionGrant>()
 
                     for assignment in activeAssignments do
                         if allowed.IsNone then
                             let! roleOpt = engine.RoleStore.GetRoleAsync(assignment.Role, cancellationToken)
 
                             match roleOpt with
-                            | None -> ()
-                            | Some role ->
+                            | Some role when not (isNull (box role)) && role.Id = assignment.Role ->
                                 for grant in role.Grants do
                                     if allowed.IsNone && PermissionPattern.covers request.Permission grant.Permission then
                                         permissionMatch <- true
 
-                                        let! scopeMatches =
-                                            Permissions.scopeMatchesAsync
-                                                request.Principal
-                                                engine.ScopeResolver
-                                                grant.Scope
-                                                request.Scope
-                                                cancellationToken
+                                        if not (GrantMetadata.isActiveAt now grant.Metadata) then
+                                            inactiveGrants.Add grant
+                                        else
+                                            let! scopeMatches =
+                                                Permissions.scopeMatchesAsync
+                                                    request.Principal
+                                                    engine.ScopeResolver
+                                                    grant.Scope
+                                                    request.Scope
+                                                    cancellationToken
 
-                                        if scopeMatches then
-                                            if not (GrantMetadata.isActiveAt now grant.Metadata) then
-                                                inactiveScopeMatch <- true
-                                            elif conditionPasses grant.Condition request.Attributes then
-                                                allowed <- Some(Allowed(assignment.Role, grant.Permission))
-                                            else
-                                                conditionFailed <- true
+                                            if scopeMatches then
+                                                if conditionPasses grant.Condition request.Attributes then
+                                                    allowed <- Some(Allowed(assignment.Role, grant.Permission))
+                                                else
+                                                    conditionFailed <- true
+                            | _ -> ()
 
                     match allowed with
                     | Some decision -> return decision
                     | None when conditionFailed -> return Denied DenyReason.AttributeEvaluationFailed
-                    | None when inactiveScopeMatch -> return Denied DenyReason.GrantNotActive
-                    | None when permissionMatch -> return Denied DenyReason.ScopeMismatch
-                    | None -> return Denied DenyReason.NoMatchingPermission
+                    | None ->
+                        let mutable inactiveScopeMatch = false
+                        let mutable i = 0
+
+                        while not inactiveScopeMatch && i < inactiveGrants.Count do
+                            let! matches =
+                                Permissions.scopeMatchesAsync
+                                    request.Principal
+                                    engine.ScopeResolver
+                                    inactiveGrants[i].Scope
+                                    request.Scope
+                                    cancellationToken
+
+                            if matches then
+                                inactiveScopeMatch <- true
+
+                            i <- i + 1
+
+                        if inactiveScopeMatch then
+                            return Denied DenyReason.GrantNotActive
+                        elif permissionMatch then
+                            return Denied DenyReason.ScopeMismatch
+                        else
+                            return Denied DenyReason.NoMatchingPermission
         }
 
     /// Returns the candidates the principal holds in the scope, passing <c>attributes</c> to grant
@@ -182,18 +229,22 @@ module Engine =
         (attributes: AttributeBag)
         : Task<Set<PermissionId>> =
         task {
+            PrincipalId.validate (nameof principal) principal
+            Names.checkScopeBag (nameof scope) scope
+
             let! assignments = engine.AssignmentStore.GetAssignmentsForPrincipalAsync(principal, cancellationToken)
             let now = engine.TimeProvider.GetUtcNow()
             let held = System.Collections.Generic.HashSet<PermissionId>()
             let pending = System.Collections.Generic.List<PermissionId>(Seq.distinct candidates)
 
-            for assignment in assignments |> List.filter (Assignment.isActiveAt now) do
+            for assignment in
+                assignments
+                |> List.filter (fun a -> not (isNull (box a)) && a.Principal = principal && Assignment.isActiveAt now a) do
                 if pending.Count > 0 then
                     let! roleOpt = engine.RoleStore.GetRoleAsync(assignment.Role, cancellationToken)
 
                     match roleOpt with
-                    | None -> ()
-                    | Some role ->
+                    | Some role when not (isNull (box role)) && role.Id = assignment.Role ->
                         for grant in role.Grants do
                             // The scope is checked only for a grant that covers a pending candidate,
                             // so the resolver is not called for grants that cannot change the result.
@@ -210,6 +261,7 @@ module Engine =
                                         if PermissionPattern.covers pending[index] grant.Permission then
                                             held.Add pending[index] |> ignore
                                             pending.RemoveAt index
+                    | _ -> ()
 
             return Set.ofSeq held
         }
@@ -232,17 +284,21 @@ module Engine =
         (attributes: AttributeBag)
         : Task<Map<PermissionId, GrantSource list>> =
         task {
+            PrincipalId.validate (nameof principal) principal
+            Names.checkScopeBag (nameof scope) scope
+
             let! assignments = engine.AssignmentStore.GetAssignmentsForPrincipalAsync(principal, cancellationToken)
             let now = engine.TimeProvider.GetUtcNow()
             let wanted = Array.ofSeq (Seq.distinct candidates)
             let sources = System.Collections.Generic.Dictionary<PermissionId, ResizeArray<GrantSource>>()
 
-            for assignment in assignments |> List.filter (Assignment.isActiveAt now) do
+            for assignment in
+                assignments
+                |> List.filter (fun a -> not (isNull (box a)) && a.Principal = principal && Assignment.isActiveAt now a) do
                 let! roleOpt = engine.RoleStore.GetRoleAsync(assignment.Role, cancellationToken)
 
                 match roleOpt with
-                | None -> ()
-                | Some role ->
+                | Some role when not (isNull (box role)) && role.Id = assignment.Role ->
                     for grant in role.Grants do
                         let covered =
                             wanted |> Array.filter (fun candidate -> PermissionPattern.covers candidate grant.Permission)
@@ -258,6 +314,7 @@ module Engine =
                                     match sources.TryGetValue candidate with
                                     | true, found -> found.Add source
                                     | false, _ -> sources[candidate] <- ResizeArray [ source ]
+                | _ -> ()
 
             return
                 sources
@@ -275,22 +332,26 @@ module Engine =
         (permission: PermissionId)
         : Task<PermissionGrant list> =
         task {
+            PrincipalId.validate (nameof principal) principal
+
             let! assignments = engine.AssignmentStore.GetAssignmentsForPrincipalAsync(principal, cancellationToken)
             let now = engine.TimeProvider.GetUtcNow()
             let grants = ResizeArray<PermissionGrant>()
 
-            for assignment in assignments |> List.filter (Assignment.isActiveAt now) do
+            for assignment in
+                assignments
+                |> List.filter (fun a -> not (isNull (box a)) && a.Principal = principal && Assignment.isActiveAt now a) do
                 let! roleOpt = engine.RoleStore.GetRoleAsync(assignment.Role, cancellationToken)
 
                 match roleOpt with
-                | None -> ()
-                | Some role ->
+                | Some role when not (isNull (box role)) && role.Id = assignment.Role ->
                     for grant in role.Grants do
                         if
                             PermissionPattern.covers permission grant.Permission
                             && GrantMetadata.isActiveAt now grant.Metadata
                         then
                             grants.Add grant
+                | _ -> ()
 
             return List.ofSeq grants
         }
@@ -320,6 +381,7 @@ module Engine =
                 for item in candidates do
                     cancellationToken.ThrowIfCancellationRequested()
                     let scope = scopeOf item
+                    Names.checkScopeBag (nameof scopeOf) scope
                     let attributes = lazy (attributesOf item)
                     let mutable admitted = false
                     let mutable remaining = grants
@@ -331,8 +393,14 @@ module Engine =
                         let! scopeMatches =
                             Permissions.scopeMatchesAsync principal engine.ScopeResolver grant.Scope scope cancellationToken
 
-                        if scopeMatches && conditionPasses grant.Condition attributes.Value then
-                            admitted <- true
+                        if scopeMatches then
+                            let passes =
+                                match grant.Condition with
+                                | None -> true
+                                | Some _ -> conditionPasses grant.Condition attributes.Value
+
+                            if passes then
+                                admitted <- true
 
                     if admitted then
                         kept.Add item
@@ -357,6 +425,7 @@ module Engine =
         (partialScope: ScopeBag)
         : Task<bool> =
         task {
+            Names.checkScopeBag (nameof partialScope) partialScope
             let! grants = activeGrantsForAsync engine cancellationToken principal permission
             let mutable found = false
             let mutable remaining = grants
@@ -365,11 +434,20 @@ module Engine =
                 let grant = remaining.Head
                 remaining <- remaining.Tail
 
-                let! admits =
-                    Permissions.scopeAdmitsAsync principal engine.ScopeResolver grant.Scope partialScope cancellationToken
+                let hasUnresolvableMarker =
+                    engine.ScopeResolver.IsNone
+                    && grant.Scope
+                       |> Map.exists (fun _ v ->
+                           match v with
+                           | ScopeValue.Marker _ -> true
+                           | ScopeValue.Literal _ -> false)
 
-                if admits then
-                    found <- true
+                if not hasUnresolvableMarker then
+                    let! admits =
+                        Permissions.scopeAdmitsAsync principal engine.ScopeResolver grant.Scope partialScope cancellationToken
+
+                    if admits then
+                        found <- true
 
             return found
         }
@@ -380,16 +458,15 @@ module Engine =
     /// assignments, that admit partialScope as in <see cref="mayAnyAsync"/>; with none, the result
     /// is Nothing. Each becomes one clause, in which a literal becomes a one-element set and a
     /// marker becomes the set that the engine's resolver, as an <see cref="IScopeValueEnumerator"/>,
-    /// returns for it; AnyValue keys are dropped, and an empty clause makes the result Everything.
-    /// The clauses are not narrowed to partialScope's values, so the caller must also apply
-    /// partialScope in the query.
+    /// returns for it, narrowed to <c>partialScope</c>'s values; AnyValue keys not in partialScope
+    /// are dropped, clauses with an empty value set are dropped as unsatisfiable (yielding Nothing
+    /// when none remain), and an empty clause makes the result Everything. Every ScopeValueSet in a
+    /// Restricted result is non-empty.
     ///
-    /// Throws <see cref="System.NotSupportedException"/> when a considered grant's scope holds a
-    /// marker and the engine has no resolver, the resolver does not implement
-    /// IScopeValueEnumerator, or it returns None for the marker, even if another grant would make
-    /// the result Everything; use <see cref="filterAsync"/> for such collections. Conditions are
-    /// ignored, so a grant with a condition contributes its clause as if the condition passed; the
-    /// caller must apply any ABAC condition itself.
+    /// Throws <see cref="System.NotSupportedException"/> when a considered grant carries an ABAC
+    /// condition, or when its scope holds a marker and the engine has no resolver, the resolver
+    /// does not implement IScopeValueEnumerator, or it returns None for the marker, even if another
+    /// grant would make the result Everything; use <see cref="filterAsync"/> for such collections.
     let visibleScopeAsync
         (engine: AuthorizationEngine)
         (cancellationToken: CancellationToken)
@@ -398,6 +475,7 @@ module Engine =
         (partialScope: ScopeBag)
         : Task<ScopeConstraint> =
         task {
+            Names.checkScopeBag (nameof partialScope) partialScope
             let! grants = activeGrantsForAsync engine cancellationToken principal permission
             let relevant = ResizeArray<PermissionGrant>()
 
@@ -422,6 +500,13 @@ module Engine =
                 let clauses = ResizeArray<Map<string, ScopeValueSet>>()
 
                 for grant in relevant do
+                    if grant.Condition.IsSome then
+                        raise (
+                            NotSupportedException(
+                                $"visibleScopeAsync cannot materialise a grant of '{PermissionPattern.format grant.Permission}' that carries an ABAC condition: conditions require per-resource attributes and cannot be represented in a ScopeConstraint. Use filterAsync instead."
+                            )
+                        )
+
                     // AnyValue keys are left out, so a clause left empty means its grant admits
                     // every resource and the result is Everything.
                     let mutable clause = Map.empty
@@ -437,7 +522,12 @@ module Engine =
 
                             match valueSet with
                             | Some AnyValue -> ()
-                            | Some(Values _ as values) -> clause <- clause.Add(key, values)
+                            | Some(Values s as values) ->
+                                if s |> Set.exists isNull then
+                                    invalidOp
+                                        $"IScopeValueEnumerator returned a null scope value for marker '{marker.Value}' under key '{key}'."
+
+                                clause <- clause.Add(key, values)
                             | None ->
                                 raise (
                                     NotSupportedException(
@@ -445,9 +535,27 @@ module Engine =
                                     )
                                 )
 
-                    clauses.Add clause
+                    for KeyValue(pKey, pValue) in partialScope do
+                        match Map.tryFind pKey clause with
+                        | None
+                        | Some AnyValue -> clause <- clause.Add(pKey, Values(Set.singleton pValue))
+                        | Some(Values allowed) ->
+                            let narrowed = if allowed.Contains pValue then Set.singleton pValue else Set.empty
+                            clause <- clause.Add(pKey, Values narrowed)
 
-                if clauses |> Seq.exists Map.isEmpty then
+                    let satisfiable =
+                        clause
+                        |> Map.forall (fun _ valueSet ->
+                            match valueSet with
+                            | AnyValue -> true
+                            | Values allowed -> not (Set.isEmpty allowed))
+
+                    if satisfiable then
+                        clauses.Add clause
+
+                if clauses.Count = 0 then
+                    return Nothing
+                elif clauses |> Seq.exists Map.isEmpty then
                     return Everything
                 else
                     return Restricted(List.ofSeq clauses)

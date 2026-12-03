@@ -213,7 +213,7 @@ await auth.AuthorizeAsync("jake", "profile:edit",
 
 ## Querying visible resources
 
-`AuthorizeAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list or search endpoint asks. Three methods answer it with the same permission and scope matching as `AuthorizeAsync`. `FilterAsync` returns exactly the resources `AuthorizeAsync` would allow. `MayAnyAsync` and `VisibleScopeAsync` do not evaluate ABAC conditions, so when a grant has a condition they can admit resources that `AuthorizeAsync` denies.
+`AuthorizeAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list or search endpoint asks. Three methods answer it with the same permission and scope matching as `AuthorizeAsync`. `FilterAsync` returns exactly the resources `AuthorizeAsync` would allow. `MayAnyAsync` does not evaluate ABAC conditions, and `VisibleScopeAsync` throws `NotSupportedException` when a contributing grant carries an ABAC condition so it never produces an unsound query predicate.
 
 ### `FilterAsync` — which of these?
 
@@ -266,9 +266,9 @@ switch (constraint)
 }
 ```
 
-The clauses are not narrowed to the partial scope you pass, so apply it in the query too. ABAC conditions are not evaluated: a grant with a condition contributes its clause as if the condition passed, so apply the condition yourself, or use `FilterAsync`.
+Each clause is narrowed to the `partialScope` you pass, and any clause with an empty value set is dropped as unsatisfiable (returning `Nothing` when none remain), so every `ScopeValueSet.Of` in `Restricted` is guaranteed non-empty. A grant with an ABAC condition cannot be pushed into a query predicate soundly, so `VisibleScopeAsync` throws `NotSupportedException` when a contributing grant has a condition; use `FilterAsync` for such collections.
 
-`VisibleScopeAsync` builds each clause by **enumerating** the grant's scope markers (`hierarchy` → the principal's subtree ids, `principal` → the principal's own value), so override `EnumerateScopeAsync` on your `ScopeValueResolver` for the markers you understand, and make `AdmitsAsync` accept the same values. Return `ScopeValueSet.Anything` for a marker that admits every value; `VisibleScopeAsync` then leaves that key out of the clause, and a clause with no keys left makes the result `Everything`. In this resolver, `PrincipalValue` and `OrgSubtreeAsync` stand for your own lookups: the first answers from memory, the second queries a database.
+`VisibleScopeAsync` builds each clause by **enumerating** the grant's scope markers (`hierarchy` → the principal's subtree ids, `principal` → the principal's own value), so override `EnumerateScopeAsync` on your `ScopeValueResolver` for the markers you understand, and make `AdmitsAsync` accept the same values. Return `ScopeValueSet.Anything` for a marker that admits every value; `VisibleScopeAsync` then leaves that key out of the clause (unless `partialScope` constrains it), and a clause with no keys left makes the result `Everything`. In this resolver, `TryGetPrincipalValue` and `OrgSubtreeAsync` stand for your own lookups: the first answers from memory, the second queries a database.
 
 ```csharp
 public sealed class OrgResolver : ScopeValueResolver
@@ -279,8 +279,9 @@ public sealed class OrgResolver : ScopeValueResolver
         CancellationToken cancellationToken) =>
         marker switch
         {
-            // Answered from memory: return a completed ValueTask.
-            ScopeMarkers.Principal => ValueTask.FromResult(requestValue == PrincipalValue(principal, scopeKey)),
+            // Answered from memory: return a completed ValueTask; an absent or empty value admits nothing.
+            ScopeMarkers.Principal => ValueTask.FromResult(
+                TryGetPrincipalValue(principal, scopeKey) is { Length: > 0 } value && requestValue == value),
             // Needs I/O: await it, passing the token on.
             ScopeMarkers.Hierarchy => InSubtreeAsync(principal, requestValue, cancellationToken),
             _ => ValueTask.FromResult(false), // a marker this resolver does not recognise admits nothing
@@ -291,7 +292,9 @@ public sealed class OrgResolver : ScopeValueResolver
         PrincipalRef principal, string scopeKey, string marker, CancellationToken cancellationToken) =>
         marker switch
         {
-            ScopeMarkers.Principal => ScopeValueSet.From([PrincipalValue(principal, scopeKey)]),
+            ScopeMarkers.Principal => TryGetPrincipalValue(principal, scopeKey) is { Length: > 0 } value
+                ? ScopeValueSet.From([value])
+                : ScopeValueSet.From([]),
             ScopeMarkers.Hierarchy => ScopeValueSet.From(await OrgSubtreeAsync(principal, cancellationToken)),
             _ => null, // marker not enumerable — VisibleScopeAsync throws for it
         };
@@ -377,8 +380,12 @@ Every `Authorizer` query method (`AuthorizeAsync`, `AllowedAmongAsync`, `GrantsA
 using System.Security.Claims;
 
 app.MapGet("/invoices/{id}", (string id, HttpContext http, InvoiceService invoices) =>
-    invoices.GetAsync(http.User.FindFirstValue(ClaimTypes.NameIdentifier)!, id, http.RequestAborted))
-    .RequireAuthorization();
+{
+    var principalId = http.User.FindFirstValue(ClaimTypes.NameIdentifier)
+        ?? http.User.FindFirstValue("sub")
+        ?? throw new UnauthorizedAccessException("Missing principal identifier claim.");
+    return invoices.GetAsync(principalId, id, http.RequestAborted);
+}).RequireAuthorization();
 ```
 
 `GetAsync` throws `UnauthorizedAccessException` for a denied request, which ASP.NET Core answers with `500` unless your exception handling maps it to `403`.
@@ -389,7 +396,7 @@ app.MapGet("/invoices/{id}", (string id, HttpContext http, InvoiceService invoic
 
 Derive from `RoleStore` and `AssignmentStore` - they return nullable types and `IReadOnlyList<T>`, never F# options or lists. The engine calls them for every request, possibly on several threads at once, and does not cache the results, so the overrides must be safe for concurrent calls. `GetAssignmentsForPrincipalAsync` may return revoked or expired assignments; the engine skips them. Its order decides which role an `Allowed` decision names when more than one role allows the request. `GetRoleAsync` returns `null` for an unknown role, and the engine skips that assignment. Both receive the `CancellationToken` passed to the `Authorizer` method; pass it on to your database calls.
 
-A store replaces the builder's in-memory store: with `UseRoleStore`, the builder's `AddRole` calls are ignored, and with `UseAssignmentStore`, its `Assign`, `AssignForWindow` and `Revoke` calls are ignored.
+A store replaces the builder's in-memory store: combining `UseRoleStore` with `AddRole`, or `UseAssignmentStore` with `Assign`, `AssignForWindow` or `Revoke`, throws `InvalidOperationException` at `Build()`.
 
 ```csharp
 using RealTree.Authzn.CSharp;
@@ -416,20 +423,28 @@ public sealed class DbRoleStore(IDbContextFactory<MyDbContext> contexts) : RoleS
         {
             foreach (var g in entity.Grants)
             {
-                // Permissions and scope values are stored as text; both forms read back exactly.
+                // Permissions, scope values and grant metadata round-trip cleanly from storage.
                 var scope = g.Scope.ToDictionary(kv => kv.Key, kv => ScopeValue.Parse(kv.Value));
+                var metadata = new GrantMetadata
+                {
+                    Source = g.Source,
+                    Reason = g.Reason,
+                    ExpiresAt = g.ExpiresAt,
+                    RevokedAt = g.RevokedAt,
+                    RevokedBy = g.RevokedBy is { Length: > 0 } by ? new PrincipalRef(by) : null,
+                };
 
                 if (scope.Count == 0)
-                    role.GrantEverywhere(g.Permission); // an unconfined grant must be asked for by name
+                    role.GrantEverywhere(g.Permission, metadata); // an unconfined grant must be asked for by name
                 else
-                    role.Grant(g.Permission, scope);
+                    role.Grant(g.Permission, metadata, scope);
             }
         });
     }
 }
 ```
 
-`Role.Define` throws `ArgumentException` when the stored rows hold two grants with the same permission pattern and scope, so reject such rows when you write them. To keep expiry and revocation, store the grant's `GrantMetadata` and pass it to `Grant(permission, metadata, scope)` or `GrantEverywhere(permission, metadata)`.
+`Role.Define` throws `ArgumentException` when the stored rows hold two grants with the same permission pattern and scope, so reject such rows when you write them.
 
 Register the stores with `AddAuthzn<TRoleStore, TAssignmentStore>`. The container creates them, so they take their dependencies from it. Each store type is registered as a singleton unless the container already has a registration for it. The engine calls the stores from concurrent requests, so a store must not hold a scoped dependency such as a `DbContext`; that is why `DbRoleStore` takes an `IDbContextFactory`. The authorizer is built when it is first resolved, and the optional callback then receives the service provider and the builder, for a scope resolver or a clock from the container. A `DbAssignmentStore` follows the same pattern as `DbRoleStore`:
 
@@ -454,8 +469,10 @@ services.AddAuthzn<DbRoleStore, DbAssignmentStore>((provider, authz) =>
 ```csharp
 public sealed class SandboxPolicy : GrantPolicy
 {
+    // MatchesResourcePrefix catches "system:restart", hierarchical children such as
+    // "system:secrets:read", and wildcards such as "*" or "*:restart" that would also grant them.
     public override Task<GrantPolicyDecision> EvaluateAsync(GrantPolicyContext context, CancellationToken cancellationToken) =>
-        Task.FromResult<GrantPolicyDecision>(context.Grant.Permission.Resource is PermissionSegment.Exactly { Name: "system" }
+        Task.FromResult<GrantPolicyDecision>(context.Grant.Permission.MatchesResourcePrefix("system")
             ? new GrantPolicyDecision.RequireConsent("Elevated permission", Tier: "elevated")
             : new GrantPolicyDecision.Allow());
 }

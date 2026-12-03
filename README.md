@@ -61,7 +61,9 @@ and `ActionName.tryCreate` return `None` instead. Each colon-separated part is n
 whitespace and no `*`, and an action holds no colon. `PermissionId.format` and `PermissionPattern.format`
 write the text form, which `ToString()` also returns, and `parse` reads it back as the same value, so a
 pattern stored as text reads back as the same pattern. A `*` is only ever a whole segment: `project:*`
-covers `project:read`, not `project:task:read`. Names are compared as exact, case-sensitive text.
+covers `project:read`, not `project:task:read`, whereas `*:read` has `*` for the whole resource segment
+and so covers `read` on every resource, including hierarchical ones such as `project:task:read`. Names
+are compared as exact, case-sensitive text.
 
 Reading permissions right-to-left provides natural semantics:
 - `project:task:read` - "For project, when dealing with task, may read"
@@ -290,9 +292,10 @@ let myScopeResolver =
             // The marker is a MarkerName; its Value is the bare name, e.g. "principal".
             let admits =
                 if marker.Value = ScopeMarkers.Principal then
-                    // Resolve @principal to the user's actual value
-                    let principalValue = getPrincipalScopeValue principal scopeKey
-                    principalValue = requestedValue
+                    // Resolve @principal to the user's actual value; an absent or empty value admits nothing
+                    match tryGetPrincipalScopeValue principal scopeKey with
+                    | Some principalValue when principalValue <> "" -> principalValue = requestedValue
+                    | _ -> false
                 elif marker.Value = ScopeMarkers.Hierarchy && scopeKey = "org" then
                     // Check if requested org is in the principal's org hierarchy
                     let userOrgHierarchy = getUserOrgHierarchy principal
@@ -454,7 +457,7 @@ host.Revoke(PrincipalId "user:25", RoleId "role:editor")
 
 ## Querying Visible Resources
 
-`Engine.evaluateAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list, search, or export endpoint asks. Three functions answer it. They match permissions and scopes as evaluation does and consider only active assignments and active grants. `filterAsync` also evaluates ABAC conditions, so it returns exactly the candidates `evaluateAsync` would allow. `mayAnyAsync` and `visibleScopeAsync` have no per-resource attributes, so they ignore conditions: they can admit a resource that a grant's condition would deny.
+`Engine.evaluateAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list, search, or export endpoint asks. Three functions answer it. They match permissions and scopes as evaluation does and consider only active assignments and active grants. `filterAsync` also evaluates ABAC conditions, so it returns exactly the candidates `evaluateAsync` would allow. `mayAnyAsync` has no per-resource attributes, so it ignores conditions; `visibleScopeAsync` raises `NotSupportedException` when a contributing grant has an ABAC condition, so it never returns an unsound query predicate.
 
 ### `filterAsync` — which of these?
 
@@ -514,7 +517,7 @@ match constraint' with
     ()
 ```
 
-The constraint ignores ABAC conditions: a grant with a condition contributes its clause as if the condition passed, so apply the condition yourself or use `filterAsync`. A grant confined only by a condition has no scope, so it makes the result `Everything`. The clauses are not narrowed to the partial scope's values, so apply the partial scope in the query as well (here, `tenant = 'acme'`).
+Each clause is narrowed to `partialScope`'s values, and any clause with an empty value set is dropped as unsatisfiable (returning `Nothing` when none remain), so every `Values` set in `Restricted` is guaranteed non-empty. A grant with an ABAC condition cannot be pushed into a query predicate soundly, so `visibleScopeAsync` raises `NotSupportedException` when a contributing grant carries a condition; use `filterAsync` for such collections.
 
 `visibleScopeAsync` turns each contributing grant into a clause by **enumerating** its scope markers — `hierarchy` becomes the principal's subtree ids, `principal` becomes the principal's own value — so the resolver must produce those sets, not merely test one value. Implement `IScopeValueEnumerator` alongside `IScopeValueResolver`:
 
@@ -527,7 +530,12 @@ let resolver =
       interface IScopeValueEnumerator with
           member _.EnumerateScopeAsync(principal, scopeKey, marker, cancellationToken) =
               match marker.Value with
-              | ScopeMarkers.Principal -> ValueTask<_>(Some(Values(Set.singleton (principalValue principal scopeKey))))
+              | ScopeMarkers.Principal ->
+                  let values =
+                      match tryGetPrincipalScopeValue principal scopeKey with
+                      | Some v when v <> "" -> Set.singleton v
+                      | _ -> Set.empty
+                  ValueTask<_>(Some(Values values))
               | ScopeMarkers.Hierarchy -> ValueTask<_>(Some(Values(orgSubtree principal)))
               | _ -> ValueTask<_>(None) } // marker not enumerable — visibleScopeAsync raises for it
 ```
@@ -785,20 +793,28 @@ type DbRoleStore(contextFactory: IDbContextFactory<AuthorizationDbContext>) =
                 match entity with
                 | null -> return None
                 | entity ->
-                    let grants =
+                    let builder =
                         entity.Grants
-                        |> Seq.map (fun g ->
-                            // Patterns and scope values have text forms that read back exactly.
-                            { Permission = PermissionPattern.parse g.Permission
-                              Scope = deserializeScope g.ScopeJson |> ScopeValue.parseScope
-                              Condition = None
-                              Metadata = GrantMetadata.empty })
-                        |> Seq.toList
+                        |> Seq.fold
+                            (fun state g ->
+                                // Patterns, scope values and grant metadata round-trip cleanly from storage.
+                                let scope = deserializeScope g.ScopeJson |> ScopeValue.parseScope
+                                let metadata =
+                                    { GrantMetadata.empty with
+                                        Source = Option.ofObj g.Source
+                                        Reason = Option.ofObj g.Reason
+                                        ExpiresAt = Option.ofNullable g.ExpiresAt
+                                        RevokedAt = Option.ofNullable g.RevokedAt
+                                        RevokedBy = Option.ofObj g.RevokedBy |> Option.map PrincipalId.create }
 
-                    let role = { Id = RoleId entity.Id; Name = entity.Name; Grants = grants }
-                    // Throws ArgumentException when two grants share a permission pattern and scope.
-                    Role.validate role
-                    return Some role
+                                if Map.isEmpty scope then
+                                    RoleBuilder.grantEverywhereWith g.Permission metadata state
+                                else
+                                    RoleBuilder.grantWith g.Permission (Some scope) None metadata state)
+                            (RoleBuilder.create entity.Id entity.Name)
+
+                    // RoleBuilder.build validates that no two grants share a permission pattern and scope.
+                    return Some(RoleBuilder.build builder)
             }
 ```
 
@@ -816,7 +832,7 @@ services.AddAuthzn(roleStore, assignmentStore) |> ignore
 services.AddAuthzn(roleStore, assignmentStore, myScopeResolver) |> ignore
 ```
 
-Without dependency injection, pass the stores to the configuration; its roles and assignments are then ignored:
+Without dependency injection, pass the stores to the configuration (do not combine `addRole`, `assign` or `revoke` with custom stores; `AuthorizationHost.build` throws `InvalidOperationException`):
 
 ```fsharp
 let host =
@@ -860,7 +876,7 @@ host.AddAssignment(Assignment.create (PrincipalId "user:new") (RoleId "role:anal
 host.Revoke(PrincipalId "user:old", RoleId "role:analyst")
 ```
 
-`AddRole` replaces any role with the same id and throws `ArgumentException` for a role with two grants of the same permission pattern and scope; `AddAssignment` appends after the principal's existing assignments; `Revoke` marks every assignment of the role to the principal revoked. `AddRole` works only with `InMemoryRoleStore`, and `AddAssignment` and `Revoke` only with `InMemoryAssignmentStore`; they throw `InvalidOperationException` when custom stores are used.
+`AddRole` replaces any role with the same id (preserving active `RevokeGrant` revocations on grants that share a `GrantKey` until `ReinstateGrant` clears them) and throws `ArgumentException` for a role with two grants of the same permission pattern and scope; `AddAssignment` appends after the principal's existing assignments; `Revoke` marks every assignment of the role to the principal revoked. `AddRole` works only with `InMemoryRoleStore`, and `AddAssignment` and `Revoke` only with `InMemoryAssignmentStore`; they throw `InvalidOperationException` when custom stores are used.
 
 The in-memory stores are safe for concurrent use: these methods can run while other threads evaluate requests. Each store replaces an immutable snapshot under a lock, and each read sees one snapshot.
 

@@ -12,11 +12,49 @@ type InMemoryRoleStore() =
     [<VolatileField>]
     let mutable roles: Map<RoleId, Role> = Map.empty
 
-    /// Adds the role, replacing any role with the same Id. Throws ArgumentException when two of its
-    /// grants have the same permission pattern and scope (see <see cref="Role.validate"/>).
+    /// Adds the role, replacing any role with the same Id. If the replaced role had grants revoked
+    /// (e.g. via <see cref="InMemoryGrantStore"/>), a grant in the new role with the same
+    /// <see cref="GrantKey.forGrant"/> whose incoming RevokedAt and RevokedBy are None inherits
+    /// that revocation until explicitly reinstated. Throws ArgumentException when two grants have
+    /// the same permission pattern and scope (see <see cref="Role.validate"/>).
     member _.Add(role: Role) =
         Role.validate role
-        lock sync (fun () -> roles <- roles.Add(role.Id, role))
+
+        lock sync (fun () ->
+            let merged =
+                match roles.TryFind role.Id with
+                | None -> role
+                | Some existing ->
+                    let revokedByKey =
+                        existing.Grants
+                        |> List.choose (fun g ->
+                            if g.Metadata.RevokedAt.IsSome || g.Metadata.RevokedBy.IsSome then
+                                Some(GrantKey.forGrant g, (g.Metadata.RevokedAt, g.Metadata.RevokedBy))
+                            else
+                                None)
+                        |> Map.ofList
+
+                    if revokedByKey.IsEmpty then
+                        role
+                    else
+                        let grants =
+                            role.Grants
+                            |> List.map (fun g ->
+                                if g.Metadata.RevokedAt.IsNone && g.Metadata.RevokedBy.IsNone then
+                                    match revokedByKey.TryFind(GrantKey.forGrant g) with
+                                    | Some(revokedAt, revokedBy) ->
+                                        { g with
+                                            Metadata =
+                                                { g.Metadata with
+                                                    RevokedAt = revokedAt
+                                                    RevokedBy = revokedBy } }
+                                    | None -> g
+                                else
+                                    g)
+
+                        { role with Grants = grants }
+
+            roles <- roles.Add(role.Id, merged))
 
     /// Replaces the role with this id by <c>update role</c>, holding the write lock from the read to
     /// the write so a concurrent Add or Update cannot be lost. Does nothing when there is no such
@@ -46,18 +84,39 @@ type InMemoryAssignmentStore() =
     /// Appends the assignment after the principal's existing assignments. An existing assignment of
     /// the same role is kept.
     member _.Add(assignment: Assignment) =
+        if isNull (box assignment) then
+            nullArg (nameof assignment)
+
+        PrincipalId.validate (nameof assignment) assignment.Principal
+        RoleId.validate (nameof assignment) assignment.Role
+
         lock sync (fun () ->
             assignments <- assignments.Add(assignment.Principal, assignmentsOf assignment.Principal @ [ assignment ]))
 
     /// Sets Revoked on every assignment of the role to the principal. Does nothing when there is
     /// none.
     member _.Revoke(principal: PrincipalId, role: RoleId) =
+        PrincipalId.validate (nameof principal) principal
+        RoleId.validate (nameof role) role
+
         lock sync (fun () ->
             match assignments.TryFind principal with
             | Some existing ->
+                let mutable keptRevoked = false
+
                 let revoked =
                     existing
-                    |> List.map (fun a -> if a.Role = role && not a.Revoked then Assignment.revoke a else a)
+                    |> List.choose (fun a ->
+                        let updated = if a.Role = role && not a.Revoked then Assignment.revoke a else a
+
+                        if updated.Revoked then
+                            if keptRevoked then
+                                None
+                            else
+                                keptRevoked <- true
+                                Some updated
+                        else
+                            Some updated)
 
                 assignments <- assignments.Add(principal, revoked)
             | None -> ())
@@ -84,6 +143,10 @@ type InMemoryGrantStore(roleStore: InMemoryRoleStore) =
         { role with Grants = newGrants }
 
     member internal _.Revoke(roleId: RoleId, grantKey: GrantKey, revokedBy: PrincipalId, at: DateTimeOffset) =
+        RoleId.validate (nameof roleId) roleId
+        GrantKey.validate (nameof grantKey) grantKey
+        PrincipalId.validate (nameof revokedBy) revokedBy
+
         roleStore.Update(
             roleId,
             fun role ->
@@ -97,6 +160,9 @@ type InMemoryGrantStore(roleStore: InMemoryRoleStore) =
         )
 
     member internal _.Reinstate(roleId: RoleId, grantKey: GrantKey) =
+        RoleId.validate (nameof roleId) roleId
+        GrantKey.validate (nameof grantKey) grantKey
+
         roleStore.Update(
             roleId,
             fun role ->

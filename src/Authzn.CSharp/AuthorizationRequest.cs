@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Microsoft.FSharp.Collections;
 using Fs = RealTree.Authzn;
 
 namespace RealTree.Authzn.CSharp;
@@ -13,6 +14,9 @@ namespace RealTree.Authzn.CSharp;
 /// </summary>
 public sealed class AuthorizationRequest
 {
+    private readonly FSharpMap<string, string> _scopeMap;
+    private readonly FSharpMap<string, object> _attributesMap;
+
     /// <summary>The principal requesting access.</summary>
     public PrincipalRef Principal { get; }
 
@@ -30,9 +34,13 @@ public sealed class AuthorizationRequest
     public IReadOnlyDictionary<string, object> Attributes { get; }
 
     /// <summary>
-    /// Creates an authorization request. Throws <see cref="ArgumentNullException"/> when
-    /// <paramref name="permission"/> is <see langword="null"/>. A <see langword="null"/>
-    /// <paramref name="scope"/> or <paramref name="attributes"/> becomes an empty dictionary.
+    /// Creates an authorization request, snapshotting <paramref name="scope"/> and
+    /// <paramref name="attributes"/> with ordinal key comparison. Throws
+    /// <see cref="ArgumentNullException"/> when <paramref name="permission"/> is
+    /// <see langword="null"/>, and <see cref="ArgumentException"/> when <paramref name="principal"/>
+    /// is default/invalid or <paramref name="scope"/> / <paramref name="attributes"/> holds a null
+    /// key, null scope value, or duplicate key. A <see langword="null"/> <paramref name="scope"/>
+    /// or <paramref name="attributes"/> becomes an empty dictionary.
     /// </summary>
     public AuthorizationRequest(
         PrincipalRef principal,
@@ -41,10 +49,13 @@ public sealed class AuthorizationRequest
         IReadOnlyDictionary<string, object>? attributes = null)
     {
         ArgumentNullException.ThrowIfNull(permission);
+        _ = principal.ToFs();
+        _scopeMap = Interop.ToStringMap(scope);
+        _attributesMap = Interop.ToObjectMap(attributes);
         Principal = principal;
         Permission = permission;
-        Scope = scope ?? Interop.EmptyScope;
-        Attributes = attributes ?? Interop.EmptyAttributes;
+        Scope = _scopeMap.IsEmpty ? Interop.EmptyScope : Interop.FromStringMap(_scopeMap);
+        Attributes = _attributesMap.IsEmpty ? Interop.EmptyAttributes : _attributesMap;
     }
 
     /// <summary>Returns a copy of this request with the given scope.</summary>
@@ -58,8 +69,8 @@ public sealed class AuthorizationRequest
     internal Fs.AuthorizationRequest ToFs()
     {
         var request = Fs.AuthorizationRequestModule.create(Principal.ToFs(), Permission.ToFs());
-        request = Fs.AuthorizationRequestModule.withScope(Interop.ToStringMap(Scope), request);
-        request = Fs.AuthorizationRequestModule.withAttributes(Interop.ToObjectMap(Attributes), request);
+        request = Fs.AuthorizationRequestModule.withScope(_scopeMap, request);
+        request = Fs.AuthorizationRequestModule.withAttributes(_attributesMap, request);
         return request;
     }
 }

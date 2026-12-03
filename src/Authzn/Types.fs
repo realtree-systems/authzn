@@ -19,6 +19,28 @@ module internal Names =
         if isNull value || not (valid value) then
             invalidArg "value" $"Not a valid {kind}: '{value}'."
 
+    /// True when an identifier (PrincipalId, RoleId, GrantKey) is non-empty and has no leading or
+    /// trailing whitespace (which also rejects whitespace-only strings).
+    let validIdentifier (value: string) =
+        not (String.IsNullOrWhiteSpace value)
+        && not (Char.IsWhiteSpace value[0])
+        && not (Char.IsWhiteSpace value[value.Length - 1])
+
+    let checkIdentifier (kind: string) (paramName: string) (value: string) =
+        if isNull value || not (validIdentifier value) then
+            invalidArg paramName $"Not a valid {kind}: '{value}'."
+
+    let checkScopeBag (paramName: string) (scope: Map<string, string>) =
+        if isNull (box scope) then
+            nullArg paramName
+
+        for KeyValue(key, value) in scope do
+            if isNull key then
+                invalidArg paramName "A scope key cannot be null."
+
+            if isNull value then
+                invalidArg paramName $"Scope value for key '{key}' cannot be null."
+
 /// The resource of a permission: one or more ':'-separated parts, such as "documents" or
 /// "project:task". Each part is non-empty and holds no whitespace and no '*'. Compared as exact,
 /// case-sensitive text. Create with <see cref="ResourceName.create"/>.
@@ -203,6 +225,34 @@ module PermissionPattern =
         segmentCovers pattern.Resource permission.Resource
         && segmentCovers pattern.Action permission.Action
 
+    /// True when <c>pattern</c> and <c>other</c> share at least one concrete permission, that is
+    /// when neither resource segment nor action segment rules the other out. Use it in write-time
+    /// grant policies so a wildcard such as "*" or "*:restart" is recognised as overlapping a
+    /// guarded pattern such as "system:restart" or "system:*".
+    let overlaps (other: PermissionPattern) (pattern: PermissionPattern) =
+        let segmentOverlaps (a: Segment<'Name>) (b: Segment<'Name>) =
+            match a, b with
+            | Segment.Any, _
+            | _, Segment.Any -> true
+            | Segment.Exactly x, Segment.Exactly y -> x = y
+
+        segmentOverlaps pattern.Resource other.Resource
+        && segmentOverlaps pattern.Action other.Action
+
+    /// True when <c>pattern</c> can match a permission under <c>resourcePrefix</c>: its resource is
+    /// <see cref="Segment.Any"/>, equals <c>resourcePrefix</c>, or is a hierarchical child
+    /// "<c>resourcePrefix</c>:...". Validates <c>resourcePrefix</c> with
+    /// <see cref="ResourceName.create"/> and throws ArgumentException when it is not a valid
+    /// resource name.
+    let matchesResourcePrefix (resourcePrefix: string) (pattern: PermissionPattern) =
+        let prefix = (ResourceName.create resourcePrefix).Value
+
+        match pattern.Resource with
+        | Segment.Any -> true
+        | Segment.Exactly resource ->
+            resource.Value = prefix
+            || resource.Value.StartsWith(prefix + ":", StringComparison.Ordinal)
+
     let private segmentOf (create: string -> 'Name option) (text: string) =
         if text = Wildcard then Some Segment.Any else create text |> Option.map Segment.Exactly
 
@@ -256,8 +306,17 @@ module PrincipalId =
     /// The id as text.
     let value (principal: PrincipalId) = principal.Value
 
-    /// Creates a principal id from its text.
-    let create (value: string) = PrincipalId value
+    /// Creates a principal id from its text. Throws ArgumentException when the text is null, empty,
+    /// whitespace, or has leading or trailing whitespace.
+    let create (value: string) =
+        Names.checkIdentifier "principal id" (nameof value) value
+        PrincipalId value
+
+    let internal validate (paramName: string) (principal: PrincipalId) =
+        if isNull (box principal) then
+            nullArg paramName
+
+        Names.checkIdentifier "principal id" paramName principal.Value
 
 /// The identifier of a role.
 type RoleId =
@@ -277,8 +336,17 @@ module RoleId =
     /// The id as text.
     let value (role: RoleId) = role.Value
 
-    /// Creates a role id from its text.
-    let create (value: string) = RoleId value
+    /// Creates a role id from its text. Throws ArgumentException when the text is null, empty,
+    /// whitespace, or has leading or trailing whitespace.
+    let create (value: string) =
+        Names.checkIdentifier "role id" (nameof value) value
+        RoleId value
+
+    let internal validate (paramName: string) (role: RoleId) =
+        if isNull (box role) then
+            nullArg paramName
+
+        Names.checkIdentifier "role id" paramName role.Value
 
 /// The reason Engine.evaluateAsync denied a request.
 [<RequireQualifiedAccess>]
@@ -419,7 +487,9 @@ module ScopeValue =
     let format (value: ScopeValue) = value.ToString()
 
     /// Reads a whole scope from its text form (see <see cref="parse"/>).
-    let parseScope (scope: Map<string, string>) : GrantScope = scope |> Map.map (fun _ text -> parse text)
+    let parseScope (scope: Map<string, string>) : GrantScope =
+        Names.checkScopeBag (nameof scope) scope
+        scope |> Map.map (fun _ text -> parse text)
 
     /// Writes a whole scope in its text form (see <see cref="format"/>).
     let formatScope (scope: GrantScope) : Map<string, string> = scope |> Map.map (fun _ value -> format value)
@@ -466,12 +536,11 @@ module GrantMetadata =
           RevokedAt = Option.None
           RevokedBy = Option.None }
 
-    /// Returns true when RevokedAt is None and ExpiresAt is None or later than now. No Engine
-    /// function allows a request through a grant for which this is false.
+    /// Returns true when RevokedAt and RevokedBy are both None and ExpiresAt is None or later than
+    /// now. No Engine function allows a request through a grant for which this is false.
     let isActiveAt (now: DateTimeOffset) (metadata: GrantMetadata) =
-        (match metadata.RevokedAt with
-         | Some _ -> false
-         | Option.None -> true)
+        metadata.RevokedAt.IsNone
+        && metadata.RevokedBy.IsNone
         && (match metadata.ExpiresAt with
             | Some exp -> now < exp
             | Option.None -> true)
@@ -526,6 +595,9 @@ module Assignment =
 
     /// Creates a new assignment with no time constraints and not revoked.
     let create principal role =
+        PrincipalId.validate (nameof principal) principal
+        RoleId.validate (nameof role) role
+
         { Principal = principal
           Role = role
           NotBefore = Option.None
@@ -667,8 +739,18 @@ module GrantKey =
     /// The key as text.
     let value (key: GrantKey) = key.Value
 
-    /// Creates a GrantKey from its text, such as a key read back from storage.
-    let create (value: string) = GrantKey value
+    /// Creates a GrantKey from its text, such as a key read back from storage. Throws
+    /// ArgumentException when the text is null, empty, whitespace, or has leading or trailing
+    /// whitespace.
+    let create (value: string) =
+        Names.checkIdentifier "grant key" (nameof value) value
+        GrantKey value
+
+    let internal validate (paramName: string) (key: GrantKey) =
+        if isNull (box key) then
+            nullArg paramName
+
+        Names.checkIdentifier "grant key" paramName key.Value
 
     /// The version tag that starts every encoding. Any change to the encoding must also change this
     /// tag, which changes every key.
@@ -729,6 +811,11 @@ module Role =
     /// their conditions into one grant, or move one of them to another role. RoleBuilder.build and
     /// InMemoryRoleStore.Add call it; a custom IRoleStore should call it on the roles it loads.
     let validate (role: Role) =
+        if isNull (box role) then
+            nullArg (nameof role)
+
+        RoleId.validate (nameof role) role.Id
+
         let duplicate =
             role.Grants
             |> List.groupBy GrantKey.forGrant

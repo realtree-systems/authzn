@@ -64,8 +64,10 @@ public static class ServiceCollectionExtensions
     /// action, but builds them when the first of them is resolved. <paramref name="configure"/> runs
     /// then, with the service provider, for example to call
     /// <see cref="AuthorizationBuilder.UseScopeResolver"/> or
-    /// <see cref="AuthorizationBuilder.UseTimeProvider"/> with services from the container. The
-    /// builder's roles and assignments are ignored, because the stores replace the in-memory ones.
+    /// <see cref="AuthorizationBuilder.UseTimeProvider"/> with services from the container. Adding
+    /// roles, assignments or revocations to the builder throws
+    /// <see cref="InvalidOperationException"/>, because the custom stores replace the in-memory
+    /// ones.
     /// </summary>
     public static IServiceCollection AddAuthzn<TRoleStore, TAssignmentStore>(
         this IServiceCollection services,

@@ -40,7 +40,7 @@ public sealed class AuthorizationBuilder
     /// </summary>
     public AuthorizationBuilder Assign(PrincipalRef principal, RoleRef role)
     {
-        _config = Fs.AuthorizationConfigModule.assign(principal.Value, role.Value, _config);
+        _config = Fs.AuthorizationConfigModule.assign(principal.ToFs().Value, role.ToFs().Value, _config);
         return this;
     }
 
@@ -56,8 +56,8 @@ public sealed class AuthorizationBuilder
         DateTimeOffset? notAfter = null)
     {
         _config = Fs.AuthorizationConfigModule.assignForWindow(
-            principal.Value,
-            role.Value,
+            principal.ToFs().Value,
+            role.ToFs().Value,
             Interop.ToOptionStruct(notBefore),
             Interop.ToOptionStruct(notAfter),
             _config);
@@ -66,19 +66,18 @@ public sealed class AuthorizationBuilder
 
     /// <summary>
     /// Revokes the assignments of <paramref name="role"/> to <paramref name="principal"/> added
-    /// before this call; an assignment added after it is not revoked. Ignored when
-    /// <see cref="UseAssignmentStore"/> supplies the store.
+    /// before this call; an assignment added after it is not revoked.
     /// </summary>
     public AuthorizationBuilder Revoke(PrincipalRef principal, RoleRef role)
     {
-        _config = Fs.AuthorizationConfigModule.revoke(principal.Value, role.Value, _config);
+        _config = Fs.AuthorizationConfigModule.revoke(principal.ToFs().Value, role.ToFs().Value, _config);
         return this;
     }
 
     /// <summary>
-    /// Uses a custom role store instead of the default in-memory store. Roles added with
-    /// <c>AddRole</c> are then ignored, and <c>Authorizer.AddRole</c> throws
-    /// <see cref="InvalidOperationException"/>.
+    /// Uses a custom role store instead of the default in-memory store. Combining this with roles
+    /// added via <c>AddRole</c> fails at <see cref="Build"/> with
+    /// <see cref="InvalidOperationException"/>, as does <c>Authorizer.AddRole</c> at runtime.
     /// </summary>
     public AuthorizationBuilder UseRoleStore(RoleStore store)
     {
@@ -87,10 +86,10 @@ public sealed class AuthorizationBuilder
     }
 
     /// <summary>
-    /// Uses a custom assignment store instead of the default in-memory store. Calls to
-    /// <see cref="Assign"/>, <see cref="AssignForWindow"/> and <see cref="Revoke"/> are then
-    /// ignored, and <see cref="Authorizer.AddAssignment"/> and <see cref="Authorizer.Revoke"/>
-    /// throw <see cref="InvalidOperationException"/>.
+    /// Uses a custom assignment store instead of the default in-memory store. Combining this with
+    /// <see cref="Assign"/>, <see cref="AssignForWindow"/> or <see cref="Revoke"/> fails at
+    /// <see cref="Build"/> with <see cref="InvalidOperationException"/>, as do
+    /// <see cref="Authorizer.AddAssignment"/> and <see cref="Authorizer.Revoke"/> at runtime.
     /// </summary>
     public AuthorizationBuilder UseAssignmentStore(AssignmentStore store)
     {

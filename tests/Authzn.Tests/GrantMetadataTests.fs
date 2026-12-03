@@ -29,6 +29,12 @@ let ``isActiveAt false when RevokedAt is set`` () =
     Assert.False(GrantMetadata.isActiveAt now m)
 
 [<Fact>]
+let ``isActiveAt false when RevokedBy is set even without RevokedAt`` () =
+    let now = DateTimeOffset.UtcNow
+    let m = { GrantMetadata.empty with RevokedBy = Some testPrincipal }
+    Assert.False(GrantMetadata.isActiveAt now m)
+
+[<Fact>]
 let ``isActiveAt false when ExpiresAt is in the past`` () =
     let now = DateTimeOffset.UtcNow
     let past = now.AddMinutes(-1.0)

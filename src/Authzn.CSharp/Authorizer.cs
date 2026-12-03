@@ -243,11 +243,15 @@ public sealed class Authorizer
     /// query (a SQL where clause or an id set) instead of filtering loaded results. It uses the
     /// active grants that cover the permission and that <see cref="MayAnyAsync"/> would accept for
     /// <paramref name="partialScope"/>. A literal in a grant scope contributes its value; for a
-    /// marker it calls <see cref="ScopeValueResolver.EnumerateScopeAsync"/>, and throws
-    /// <see cref="NotSupportedException"/> when that returns <see langword="null"/> or no scope
-    /// resolver is configured (use <see cref="FilterAsync{T}"/> for scopes that are not
-    /// enumerable). ABAC conditions are not evaluated, so a grant with a condition contributes as
-    /// if the condition passed; the caller applies conditions separately.
+    /// marker it calls <see cref="ScopeValueResolver.EnumerateScopeAsync"/>, narrows each clause
+    /// to <paramref name="partialScope"/>, and drops unsatisfiable clauses with an empty value set
+    /// (yielding <see cref="ScopeConstraint.Nothing"/> when none remain, so every
+    /// <see cref="ScopeValueSet.Of"/> in <see cref="ScopeConstraint.Restricted"/> is non-empty).
+    /// Throws <see cref="NotSupportedException"/> when a considered grant carries an ABAC
+    /// condition, or when a marker returns <see langword="null"/> from
+    /// <see cref="ScopeValueResolver.EnumerateScopeAsync"/> or no scope resolver is configured
+    /// (use <see cref="FilterAsync{T}"/> for collections governed by conditions or non-enumerable
+    /// scopes).
     /// </summary>
     public async Task<ScopeConstraint> VisibleScopeAsync(
         PrincipalRef principal,
@@ -263,7 +267,10 @@ public sealed class Authorizer
 
     /// <summary>
     /// Adds <paramref name="role"/> to the in-memory role store, replacing any role with the same
-    /// id. Throws <see cref="InvalidOperationException"/> when a custom role store is in use.
+    /// id while preserving per-grant revocations on grants that share a <see cref="GrantRef"/>
+    /// (unless the incoming grant sets its own revocation metadata; call
+    /// <see cref="ReinstateGrant"/> to clear a revocation). Throws
+    /// <see cref="InvalidOperationException"/> when a custom role store is in use.
     /// </summary>
     public void AddRole(Role role)
     {

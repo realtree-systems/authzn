@@ -65,6 +65,44 @@ public class ConversionTests
         Assert.Equal("abc123", GrantRef.FromFs(new GrantRef("abc123").ToFs()).Value);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(" alice")]
+    [InlineData("alice ")]
+    public void Identifiers_reject_empty_whitespace_and_padded_values(string invalid)
+    {
+        Assert.Throws<ArgumentException>(() => new PrincipalRef(invalid));
+        Assert.Throws<ArgumentException>(() => new RoleRef(invalid));
+        Assert.Throws<ArgumentException>(() => new GrantRef(invalid));
+    }
+
+    [Fact]
+    public void Identifiers_reject_null_and_default_structs()
+    {
+        Assert.Throws<ArgumentException>(() => new PrincipalRef(null!));
+        Assert.Throws<ArgumentException>(() => new RoleRef(null!));
+        Assert.Throws<ArgumentException>(() => new GrantRef(null!));
+
+        Assert.Throws<ArgumentException>(() => default(PrincipalRef).ToFs());
+        Assert.Throws<ArgumentException>(() => default(RoleRef).ToFs());
+        Assert.Throws<ArgumentException>(() => default(GrantRef).ToFs());
+        Assert.Equal(string.Empty, default(PrincipalRef).ToString());
+    }
+
+    [Fact]
+    public void Scope_and_value_sets_reject_null_values_and_duplicate_keys()
+    {
+        Assert.Throws<ArgumentNullException>(() =>
+            Interop.ToStringMap(new Dictionary<string, string> { ["tenant"] = null! }));
+        Assert.Throws<ArgumentException>(() =>
+            Interop.ToStringMap(new[] { ("tenant", "a"), ("tenant", "b") }));
+        Assert.Throws<ArgumentException>(() =>
+            Interop.ToGrantScope(new (string, ScopeValue)[] { ("tenant", new ScopeValue.Literal("a")), ("tenant", new ScopeValue.Literal("b")) }));
+        Assert.Throws<ArgumentException>(() => ScopeValueSet.From(new string[] { "acme", null! }));
+        Assert.Throws<ArgumentException>(() => new ScopeValueSet.Of(new HashSet<string> { null! }));
+    }
+
     [Fact]
     public void Permission_parses_and_round_trips()
     {
