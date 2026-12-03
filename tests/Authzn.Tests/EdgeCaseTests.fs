@@ -350,3 +350,111 @@ let ``assignForWindow denies when outside window`` () =
         Assert.False(decision.IsAllowed)
         Assert.Equal(Denied DenyReason.AssignmentNotActive, decision)
     }
+
+[<Fact>]
+let ``engine ignores custom store assignments and roles whose ids do not ordinally match`` () =
+    task {
+        // Simulates a case-insensitive or trailing-space-insensitive SQL collation returning "alice"
+        // and "admin" when "ALICE" and "ADMIN" were queried.
+        let mismatchedAssignmentStore =
+            { new IAssignmentStore with
+                member _.GetAssignmentsForPrincipalAsync(_, _) =
+                    System.Threading.Tasks.Task.FromResult([ Assignment.create (PrincipalId "alice") (RoleId "admin") ]) }
+
+        let mismatchedRoleStore =
+            { new IRoleStore with
+                member _.GetRoleAsync(_, _) =
+                    System.Threading.Tasks.Task.FromResult(Some adminRole) }
+
+        let engine1 = AuthorizationEngine.create mismatchedRoleStore mismatchedAssignmentStore
+        let read = PermissionId.create "docs" "read"
+
+        let! d1 =
+            AuthorizationRequest.create (PrincipalId "ALICE") read
+            |> Engine.evaluateAsync engine1 CancellationToken.None
+
+        Assert.Equal(Denied DenyReason.NoAssignments, d1)
+        let! held1 = Engine.allowedAmongAsync engine1 CancellationToken.None (PrincipalId "ALICE") [ read ] Map.empty Map.empty
+        Assert.Empty(held1)
+
+        // Matching principal, but role store returns "admin" when assignment asked for "ADMIN".
+        let wrongRoleAssignmentStore =
+            { new IAssignmentStore with
+                member _.GetAssignmentsForPrincipalAsync(p, _) =
+                    System.Threading.Tasks.Task.FromResult([ Assignment.create p (RoleId "ADMIN") ]) }
+
+        let engine2 = AuthorizationEngine.create mismatchedRoleStore wrongRoleAssignmentStore
+
+        let! d2 =
+            AuthorizationRequest.create (PrincipalId "alice") read
+            |> Engine.evaluateAsync engine2 CancellationToken.None
+
+        Assert.Equal(Denied DenyReason.NoMatchingPermission, d2)
+        let! any2 = Engine.mayAnyAsync engine2 CancellationToken.None (PrincipalId "alice") read Map.empty
+        Assert.False(any2)
+    }
+
+[<Fact>]
+let ``evaluateAsync does not call scope resolver on revoked grants when an active grant allows`` () =
+    task {
+        let mutable resolverCalls = 0
+
+        let countingResolver =
+            syncResolver (fun _ _ _ _ ->
+                resolverCalls <- resolverCalls + 1
+                true)
+
+        let revokedRole =
+            { Id = RoleId "revoked-role"
+              Name = "Revoked"
+              Grants =
+                [ { Permission = PermissionPattern.parse "docs:read"
+                    Scope = Map.ofList [ "org", ScopeValue.hierarchy ]
+                    Condition = None
+                    Metadata = { GrantMetadata.empty with RevokedAt = Some DateTimeOffset.UtcNow } } ] }
+
+        let engine =
+            buildEngineWithResolver
+                [ revokedRole; readerRole ]
+                [ Assignment.create testPrincipal (RoleId "revoked-role")
+                  Assignment.create testPrincipal (RoleId "reader") ]
+                countingResolver
+
+        let! decision =
+            AuthorizationRequest.create testPrincipal (PermissionId.create "documents" "read")
+            |> Engine.evaluateAsync engine CancellationToken.None
+
+        Assert.True(decision.IsAllowed)
+        Assert.Equal(0, resolverCalls)
+    }
+
+[<Fact>]
+let ``scope matching checks literals before invoking marker resolver`` () =
+    task {
+        let mutable resolverCalls = 0
+
+        let countingResolver =
+            syncResolver (fun _ _ _ _ ->
+                resolverCalls <- resolverCalls + 1
+                true)
+
+        let role =
+            { Id = RoleId "scoped"
+              Name = "Scoped"
+              Grants =
+                [ { Permission = PermissionPattern.parse "docs:read"
+                    Scope = Map.ofList [ "org", ScopeValue.hierarchy; "tenant", ScopeValue.Literal "acme" ]
+                    Condition = None
+                    Metadata = GrantMetadata.empty } ] }
+
+        let engine =
+            buildEngineWithResolver [ role ] [ Assignment.create testPrincipal (RoleId "scoped") ] countingResolver
+
+        let! decision =
+            AuthorizationRequest.create testPrincipal (PermissionId.create "docs" "read")
+            |> AuthorizationRequest.withScope (Map.ofList [ "org", "o1"; "tenant", "wrong" ])
+            |> Engine.evaluateAsync engine CancellationToken.None
+
+        Assert.Equal(Denied DenyReason.ScopeMismatch, decision)
+        Assert.Equal(0, resolverCalls)
+    }

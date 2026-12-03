@@ -36,9 +36,9 @@ public sealed record GrantMetadata
     public static GrantMetadata Empty { get; } = new();
 
     /// <summary>
-    /// Returns whether the grant is active at <paramref name="at"/>: <see cref="RevokedAt"/> is
-    /// <see langword="null"/>, and <see cref="ExpiresAt"/> is <see langword="null"/> or later than
-    /// <paramref name="at"/>.
+    /// Returns whether the grant is active at <paramref name="at"/>: <see cref="RevokedAt"/> and
+    /// <see cref="RevokedBy"/> are both <see langword="null"/>, and <see cref="ExpiresAt"/> is
+    /// <see langword="null"/> or later than <paramref name="at"/>.
     /// </summary>
     public bool IsActiveAt(DateTimeOffset at) => Fs.GrantMetadataModule.isActiveAt(at, ToFs());
 

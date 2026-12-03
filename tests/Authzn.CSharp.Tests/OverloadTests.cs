@@ -70,6 +70,26 @@ public class OverloadTests
     }
 
     [Fact]
+    public async Task AuthorizationRequest_snapshots_mutable_scope_and_attributes_and_Grant_rejects_duplicate_keys()
+    {
+        var b = new RoleBuilder("r", "R");
+        Assert.Throws<ArgumentException>(() =>
+            b.Grant("a:write", ("tenant", new ScopeValue.Literal("acme")), ("tenant", new ScopeValue.Literal("other"))));
+
+        var auth = new AuthorizationBuilder()
+            .AddRole("r", "R", r => r.Grant("a:write", ("tenant", new ScopeValue.Literal("acme"))))
+            .Assign("u", "r")
+            .Build();
+
+        var mutableScope = new Dictionary<string, string> { ["tenant"] = "wrong" };
+        var request = new AuthorizationRequest("u", Permission.Parse("a:write"), mutableScope);
+        mutableScope["tenant"] = "acme";
+
+        // Mutating the caller's dictionary after constructing AuthorizationRequest does not alter the request.
+        Assert.False((await auth.AuthorizeAsync(request)).IsAllowed);
+    }
+
+    [Fact]
     public void Identifier_and_permission_conversions()
     {
         PrincipalRef principal = "alice";

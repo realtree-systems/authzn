@@ -40,6 +40,13 @@ internal static class Interop
         {
             foreach (var kv in source)
             {
+                ArgumentNullException.ThrowIfNull(kv.Key, "scope.Key");
+                ArgumentNullException.ThrowIfNull(kv.Value, $"scope[{kv.Key}]");
+                if (MapModule.ContainsKey(kv.Key, map))
+                {
+                    throw new ArgumentException($"Duplicate scope key '{kv.Key}'.", nameof(source));
+                }
+
                 map = MapModule.Add(kv.Key, kv.Value, map);
             }
         }
@@ -54,6 +61,13 @@ internal static class Interop
         {
             foreach (var (key, value) in pairs)
             {
+                ArgumentNullException.ThrowIfNull(key, "scope.Key");
+                ArgumentNullException.ThrowIfNull(value, $"scope[{key}]");
+                if (MapModule.ContainsKey(key, map))
+                {
+                    throw new ArgumentException($"Duplicate scope key '{key}'.", nameof(pairs));
+                }
+
                 map = MapModule.Add(key, value, map);
             }
         }
@@ -68,6 +82,12 @@ internal static class Interop
         {
             foreach (var kv in source)
             {
+                ArgumentNullException.ThrowIfNull(kv.Key, "attributes.Key");
+                if (MapModule.ContainsKey(kv.Key, map))
+                {
+                    throw new ArgumentException($"Duplicate attribute key '{kv.Key}'.", nameof(source));
+                }
+
                 map = MapModule.Add(kv.Key, kv.Value, map);
             }
         }
@@ -76,7 +96,7 @@ internal static class Interop
     }
 
     internal static IReadOnlyDictionary<string, string> FromStringMap(FSharpMap<string, string> map) =>
-        map.ToDictionary(kv => kv.Key, kv => kv.Value);
+        map.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
 
     internal static FSharpMap<string, Fs.ScopeValue> ToGrantScope(IEnumerable<KeyValuePair<string, ScopeValue>>? source)
     {
@@ -85,7 +105,13 @@ internal static class Interop
         {
             foreach (var kv in source)
             {
+                ArgumentNullException.ThrowIfNull(kv.Key, "scope.Key");
                 ArgumentNullException.ThrowIfNull(kv.Value, $"scope[{kv.Key}]");
+                if (MapModule.ContainsKey(kv.Key, map))
+                {
+                    throw new ArgumentException($"Duplicate scope key '{kv.Key}'.", nameof(source));
+                }
+
                 map = MapModule.Add(kv.Key, kv.Value.ToFs(), map);
             }
         }

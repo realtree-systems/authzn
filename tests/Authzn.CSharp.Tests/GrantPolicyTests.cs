@@ -113,4 +113,39 @@ public class GrantPolicyTests
         Assert.Throws<ArgumentNullException>(() => new GrantPolicyContext("u", role.Id, null!));
         Assert.Throws<ArgumentException>(() => new GrantPolicyChain(new GrantPolicy[] { null! }));
     }
+
+    private sealed class PrefixSandboxPolicy : GrantPolicy
+    {
+        public override Task<GrantPolicyDecision> EvaluateAsync(GrantPolicyContext context, CancellationToken cancellationToken) =>
+            Task.FromResult<GrantPolicyDecision>(context.Grant.Permission.MatchesResourcePrefix("system")
+                ? new GrantPolicyDecision.RequireConsent("Elevated permission", Tier: "elevated")
+                : new GrantPolicyDecision.Allow());
+    }
+
+    [Theory]
+    [InlineData("system:restart", true)]
+    [InlineData("system:secrets:read", true)]
+    [InlineData("*:restart", true)]
+    [InlineData("*", true)]
+    [InlineData("system-logs:read", false)]
+    [InlineData("documents:*", false)]
+    public async Task MatchesResourcePrefix_and_Overlaps_guard_against_wildcard_and_child_bypasses(string proposed, bool requiresConsent)
+    {
+        var chain = new GrantPolicyChain([new PrefixSandboxPolicy()]);
+        var role = Role.Define("app", "App", r => r.GrantEverywhere(proposed));
+        var decision = await chain.EvaluateAsync(new GrantPolicyContext("installer", role.Id, role.Grants[0]));
+
+        if (requiresConsent)
+        {
+            Assert.IsType<GrantPolicyDecision.RequireConsent>(decision);
+        }
+        else
+        {
+            Assert.IsType<GrantPolicyDecision.Allow>(decision);
+        }
+
+        Assert.Equal(
+            proposed is "system:restart" or "*:restart" or "*",
+            PermissionPattern.Parse(proposed).Overlaps(PermissionPattern.Parse("system:*")));
+    }
 }

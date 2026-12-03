@@ -265,3 +265,46 @@ let ``tryParse and tryCreate return None for invalid text`` () =
     Assert.Equal(Some(ScopeValue.Literal "acme"), ScopeValue.tryParse "acme")
     Assert.Equal(None, MarkerName.tryCreate "@principal")
     Assert.True((MarkerName.tryCreate "principal").IsSome)
+
+[<Theory>]
+[<InlineData("")>]
+[<InlineData("   ")>]
+[<InlineData(" alice")>]
+[<InlineData("alice ")>]
+[<InlineData("\talice")>]
+let ``identifier factories reject empty, whitespace and padded ids`` (bad: string) =
+    Assert.Throws<ArgumentException>(fun () -> PrincipalId.create bad |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> RoleId.create bad |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> GrantKey.create bad |> ignore) |> ignore
+
+[<Fact>]
+let ``identifier factories reject null`` () =
+    Assert.Throws<ArgumentException>(fun () -> PrincipalId.create null |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> RoleId.create null |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> GrantKey.create null |> ignore) |> ignore
+
+[<Fact>]
+let ``PermissionPattern.overlaps detects wildcard and exact intersections`` () =
+    let overlaps a b =
+        PermissionPattern.overlaps (PermissionPattern.parse a) (PermissionPattern.parse b)
+
+    Assert.True(overlaps "system:*" "*")
+    Assert.True(overlaps "system:*" "*:restart")
+    Assert.True(overlaps "system:restart" "system:*")
+    Assert.True(overlaps "system:restart" "*:restart")
+    Assert.False(overlaps "system:*" "documents:*")
+    Assert.False(overlaps "system:read" "system:write")
+
+[<Fact>]
+let ``PermissionPattern.matchesResourcePrefix catches wildcards and hierarchical children`` () =
+    let matches prefix pattern =
+        PermissionPattern.matchesResourcePrefix prefix (PermissionPattern.parse pattern)
+
+    Assert.True(matches "system" "system:restart")
+    Assert.True(matches "system" "system:secrets:read")
+    Assert.True(matches "system" "*")
+    Assert.True(matches "system" "*:restart")
+    Assert.False(matches "system" "system-logs:read")
+    Assert.False(matches "system" "documents:read")
+    Assert.Throws<ArgumentException>(fun () -> matches "system:*" "system:read" |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> matches "" "system:read" |> ignore) |> ignore

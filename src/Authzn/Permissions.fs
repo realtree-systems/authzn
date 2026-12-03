@@ -16,17 +16,20 @@ let private matchValueAsync
     (requestedValue: string)
     (cancellationToken: CancellationToken)
     : ValueTask<bool> =
-    match grantValue with
-    | ScopeValue.Literal literal -> ValueTask<bool>((literal = requestedValue))
-    | ScopeValue.Marker marker ->
-        match resolver with
-        | Some r -> r.AdmitsAsync(principal, key, marker, requestedValue, cancellationToken)
-        | None -> ValueTask<bool>(false)
+    if isNull key || isNull requestedValue then
+        ValueTask<bool>(false)
+    else
+        match grantValue with
+        | ScopeValue.Literal literal -> ValueTask<bool>((literal = requestedValue))
+        | ScopeValue.Marker marker ->
+            match resolver with
+            | Some r -> r.AdmitsAsync(principal, key, marker, requestedValue, cancellationToken)
+            | None -> ValueTask<bool>(false)
 
-/// Checks the grant's keys in key order and stops at the first that fails. <c>missing</c> is the
-/// result for a grant key the scope lacks. Completes synchronously until the resolver returns a
-/// ValueTask that has not completed, so a scope of literals, or a resolver that answers from
-/// memory, allocates no Task.
+/// Checks missing keys and literals synchronously before calling the resolver on markers, and stops
+/// at the first key that fails. <c>missing</c> is the result for a grant key the scope lacks.
+/// Completes synchronously until the resolver returns a ValueTask that has not completed, so a
+/// scope of literals, or a resolver that answers from memory, allocates no Task.
 let private allKeysAsync
     (principal: PrincipalId)
     (resolver: IScopeValueResolver option)
@@ -35,30 +38,62 @@ let private allKeysAsync
     (scope: ScopeBag)
     (cancellationToken: CancellationToken)
     : ValueTask<bool> =
-    let rec loop (keys: (string * ScopeValue) list) : ValueTask<bool> =
-        match keys with
-        | [] -> ValueTask<bool>(true)
-        | (key, grantValue) :: rest ->
+    let markers = ResizeArray<string * MarkerName * string>()
+    let mutable literalsPass = true
+
+    use enumerator = (grantScope :> System.Collections.Generic.IEnumerable<_>).GetEnumerator()
+
+    while literalsPass && enumerator.MoveNext() do
+        let (KeyValue(key, grantValue)) = enumerator.Current
+
+        if isNull key then
+            literalsPass <- false
+        else
             match Map.tryFind key scope with
-            | None -> if missing then loop rest else ValueTask<bool>(false)
+            | None ->
+                if not missing then
+                    literalsPass <- false
             | Some requestedValue ->
-                let pending = matchValueAsync principal resolver key grantValue requestedValue cancellationToken
+                if isNull requestedValue then
+                    literalsPass <- false
+                else
+                    match grantValue with
+                    | ScopeValue.Literal literal ->
+                        if literal <> requestedValue then
+                            literalsPass <- false
+                    | ScopeValue.Marker marker ->
+                        if resolver.IsNone then
+                            literalsPass <- false
+                        else
+                            markers.Add(key, marker, requestedValue)
+
+    if not literalsPass then
+        ValueTask<bool>(false)
+    elif markers.Count = 0 then
+        ValueTask<bool>(true)
+    else
+        let rec loop (index: int) : ValueTask<bool> =
+            if index >= markers.Count then
+                ValueTask<bool>(true)
+            else
+                let (key, marker, requestedValue) = markers[index]
+                let pending = matchValueAsync principal resolver key (ScopeValue.Marker marker) requestedValue cancellationToken
 
                 if pending.IsCompletedSuccessfully then
-                    if pending.Result then loop rest else ValueTask<bool>(false)
+                    if pending.Result then loop (index + 1) else ValueTask<bool>(false)
                 else
                     ValueTask<bool>(
                         task {
                             let! matched = pending
 
                             if matched then
-                                return! (loop rest).AsTask()
+                                return! (loop (index + 1)).AsTask()
                             else
                                 return false
                         }
                     )
 
-    loop (Map.toList grantScope)
+        loop 0
 
 /// True if the granted scope satisfies the requested scope. All keys in the grant scope must exist
 /// in the request scope with matching values; request keys the grant scope lacks are ignored, so an

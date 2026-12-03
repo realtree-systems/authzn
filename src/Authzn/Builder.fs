@@ -15,9 +15,12 @@ module RoleBuilder =
               Name: string
               Grants: PermissionGrant list }
 
-    /// Creates a new role builder state with the given id and name, and no grants.
+    /// Creates a new role builder state with the given id and name, and no grants. Throws
+    /// ArgumentException when the id is null, empty, whitespace, or has leading or trailing
+    /// whitespace.
     let create (id: string) (name: string) : State =
-        { Id = RoleId id; Name = name; Grants = [] }
+        ArgumentNullException.ThrowIfNull(name, nameof name)
+        { Id = RoleId.create id; Name = name; Grants = [] }
 
     /// Adds the grant at the head of state.Grants. build reverses the list, so the role keeps its
     /// grants in the order they were added.
@@ -126,12 +129,14 @@ module RoleBuilder =
 type AuthorizationConfig =
     internal
         { /// Roles to register in the in-memory store, in the order they were added. Their ids must
-          /// be distinct. Ignored if a custom RoleStore is provided.
+          /// be distinct. Cannot be combined with a custom RoleStore.
           Roles: Role list
           /// Assignments to register in the in-memory store, in the order they were added, which is
-          /// the order the store returns them and Engine.evaluateAsync checks their roles. Ignored
-          /// if a custom AssignmentStore is provided.
+          /// the order the store returns them and Engine.evaluateAsync checks their roles. Cannot
+          /// be combined with a custom AssignmentStore.
           Assignments: Assignment list
+          /// True when assign, assignForWindow, or revoke was called on this configuration.
+          HasConfiguredAssignments: bool
           /// Optional custom role store. If None, an InMemoryRoleStore is created.
           RoleStore: IRoleStore option
           /// Optional custom assignment store. If None, an InMemoryAssignmentStore is created.
@@ -150,6 +155,7 @@ module AuthorizationConfig =
     let defaultConfig =
         { Roles = []
           Assignments = []
+          HasConfiguredAssignments = false
           RoleStore = None
           AssignmentStore = None
           ScopeResolver = None
@@ -171,8 +177,11 @@ module AuthorizationConfig =
     /// Assigns a role to a principal with no time constraints, after the assignments already
     /// configured.
     let assign (principal: string) (role: string) (config: AuthorizationConfig) =
-        let a = Assignment.create (PrincipalId principal) (RoleId role)
-        { config with Assignments = config.Assignments @ [ a ] }
+        let a = Assignment.create (PrincipalId.create principal) (RoleId.create role)
+
+        { config with
+            Assignments = config.Assignments @ [ a ]
+            HasConfiguredAssignments = true }
 
     /// Assigns a role to a principal, active from notBefore (inclusive) until notAfter (exclusive),
     /// after the assignments already configured. None leaves that end of the window open.
@@ -184,35 +193,39 @@ module AuthorizationConfig =
         (config: AuthorizationConfig)
         =
         let a =
-            { Principal = PrincipalId principal
-              Role = RoleId role
+            { Principal = PrincipalId.create principal
+              Role = RoleId.create role
               NotBefore = notBefore
               NotAfter = notAfter
               Revoked = false }
 
-        { config with Assignments = config.Assignments @ [ a ] }
+        { config with
+            Assignments = config.Assignments @ [ a ]
+            HasConfiguredAssignments = true }
 
     /// Revokes the principal's assignments of the role configured so far. An assignment added later
-    /// in the pipeline is not revoked. Ignored when a custom assignment store is configured, like
-    /// every configured assignment.
+    /// in the pipeline is not revoked.
     let revoke (principal: string) (role: string) (config: AuthorizationConfig) =
-        let principal, role = PrincipalId principal, RoleId role
+        let principal, role = PrincipalId.create principal, RoleId.create role
 
         { config with
+            HasConfiguredAssignments = true
             Assignments =
                 config.Assignments
                 |> List.map (fun a ->
                     if a.Principal = principal && a.Role = role then Assignment.revoke a else a) }
 
-    /// Specifies a custom IRoleStore implementation instead of the default InMemoryRoleStore. The
-    /// configured Roles are then ignored. Throws ArgumentNullException when the store is null.
+    /// Specifies a custom IRoleStore implementation instead of the default InMemoryRoleStore.
+    /// Combining this with configured roles (addRole) fails at AuthorizationHost.build with
+    /// InvalidOperationException. Throws ArgumentNullException when the store is null.
     let useRoleStore (store: IRoleStore) (config: AuthorizationConfig) =
         ArgumentNullException.ThrowIfNull(store, nameof store)
         { config with RoleStore = Some store }
 
     /// Specifies a custom IAssignmentStore implementation instead of the default
-    /// InMemoryAssignmentStore. The configured Assignments are then ignored. Throws
-    /// ArgumentNullException when the store is null.
+    /// InMemoryAssignmentStore. Combining this with configured assignments or revocations (assign,
+    /// assignForWindow, revoke) fails at AuthorizationHost.build with InvalidOperationException.
+    /// Throws ArgumentNullException when the store is null.
     let useAssignmentStore (store: IAssignmentStore) (config: AuthorizationConfig) =
         ArgumentNullException.ThrowIfNull(store, nameof store)
         { config with AssignmentStore = Some store }
@@ -291,7 +304,12 @@ module AuthorizationHost =
     let build (config: AuthorizationConfig) =
         let roleStore =
             match config.RoleStore with
-            | Some s -> s
+            | Some s ->
+                if not config.Roles.IsEmpty then
+                    invalidOp
+                        "Configured roles cannot be combined with a custom IRoleStore; store roles in your IRoleStore instead."
+
+                s
             | None ->
                 let store = InMemoryRoleStore()
 
@@ -302,7 +320,12 @@ module AuthorizationHost =
 
         let assignmentStore =
             match config.AssignmentStore with
-            | Some s -> s
+            | Some s ->
+                if not config.Assignments.IsEmpty || config.HasConfiguredAssignments then
+                    invalidOp
+                        "Configured assignments or revocations cannot be combined with a custom IAssignmentStore; manage assignments in your IAssignmentStore instead."
+
+                s
             | None ->
                 let store = InMemoryAssignmentStore()
 

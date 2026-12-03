@@ -249,3 +249,51 @@ let ``AuthorizationHost.RevokeGrant and ReinstateGrant throw with a custom role 
 
     Assert.Throws<InvalidOperationException>(fun () -> host.ReinstateGrant(RoleId "r", key))
     |> ignore
+
+[<Fact>]
+let ``AddRole preserves per-grant revocations on matching GrantKeys until ReinstateGrant`` () =
+    task {
+        let initial =
+            RoleBuilder.create "ops" "Ops"
+            |> RoleBuilder.grantEverywhere "docs:read"
+            |> RoleBuilder.grantEverywhere "docs:write"
+            |> RoleBuilder.build
+
+        let host =
+            AuthorizationConfig.defaultConfig
+            |> AuthorizationConfig.addRole initial
+            |> AuthorizationConfig.assign "user-1" "ops"
+            |> AuthorizationHost.build
+
+        let readKey = GrantKey.forGrant initial.Grants.Head
+        host.RevokeGrant(RoleId "ops", readKey, PrincipalId "security")
+
+        // Updating the role to add metrics:read must not silently resurrect the revoked docs:read grant.
+        let updated =
+            RoleBuilder.create "ops" "Ops"
+            |> RoleBuilder.grantEverywhere "docs:read"
+            |> RoleBuilder.grantEverywhere "docs:write"
+            |> RoleBuilder.grantEverywhere "metrics:read"
+            |> RoleBuilder.build
+
+        host.AddRole(updated)
+
+        let! readAfterUpdate =
+            AuthorizationRequest.create testPrincipal (PermissionId.parse "docs:read")
+            |> Engine.evaluateAsync host.Engine CancellationToken.None
+
+        let! metricsAfterUpdate =
+            AuthorizationRequest.create testPrincipal (PermissionId.parse "metrics:read")
+            |> Engine.evaluateAsync host.Engine CancellationToken.None
+
+        Assert.Equal(Denied DenyReason.GrantNotActive, readAfterUpdate)
+        Assert.True(metricsAfterUpdate.IsAllowed)
+
+        host.ReinstateGrant(RoleId "ops", readKey)
+
+        let! readAfterReinstate =
+            AuthorizationRequest.create testPrincipal (PermissionId.parse "docs:read")
+            |> Engine.evaluateAsync host.Engine CancellationToken.None
+
+        Assert.True(readAfterReinstate.IsAllowed)
+    }

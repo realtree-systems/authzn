@@ -356,6 +356,8 @@ static class RealTree.Authzn.PermissionPatternModule
   method public static RealTree.Authzn.PermissionPattern parse(string text)
   method public static bool covers(RealTree.Authzn.PermissionId permission, RealTree.Authzn.PermissionPattern pattern)
   method public static bool isWildcard(RealTree.Authzn.PermissionPattern pattern)
+  method public static bool matchesResourcePrefix(string resourcePrefix, RealTree.Authzn.PermissionPattern pattern)
+  method public static bool overlaps(RealTree.Authzn.PermissionPattern other, RealTree.Authzn.PermissionPattern pattern)
   method public static string format(RealTree.Authzn.PermissionPattern pattern)
 
 sealed class RealTree.Authzn.PrincipalId : IComparable, IComparable<RealTree.Authzn.PrincipalId>, IEquatable<RealTree.Authzn.PrincipalId>, IStructuralComparable, IStructuralEquatable

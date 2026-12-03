@@ -274,3 +274,91 @@ let ``every query refuses a marker the resolver does not recognise, even against
         let! constr = Engine.visibleScopeAsync engine CancellationToken.None testPrincipal read acme
         Assert.Equal(Nothing, constr)
     }
+
+[<Fact>]
+let ``visibleScopeAsync throws NotSupportedException when a relevant grant carries an ABAC condition`` () =
+    task {
+        let condRole =
+            RoleBuilder.create "cond" "Conditional"
+            |> RoleBuilder.grant "reports:read" None (Some(fun _ -> false))
+            |> RoleBuilder.build
+
+        let engine = buildEngine [ condRole ] [ Assignment.create testPrincipal (RoleId "cond") ]
+        let read = PermissionId.create "reports" "read"
+
+        let! _ =
+            Assert.ThrowsAsync<NotSupportedException>(fun () ->
+                Engine.visibleScopeAsync engine CancellationToken.None testPrincipal read Map.empty :> Task)
+
+        ()
+    }
+
+[<Fact>]
+let ``visibleScopeAsync narrows unscoped and marker grants to partialScope`` () =
+    task {
+        let engine = buildEngine [ adminRole ] [ Assignment.create testPrincipal (RoleId "admin") ]
+        let read = PermissionId.create "reports" "read"
+
+        let! constr =
+            Engine.visibleScopeAsync engine CancellationToken.None testPrincipal read (Map.ofList [ "tenant", "acme" ])
+
+        Assert.Equal(Restricted [ Map.ofList [ "tenant", Values(Set.singleton "acme") ] ], constr)
+    }
+
+[<Fact>]
+let ``visibleScopeAsync prunes clauses with empty enumerated sets to Nothing`` () =
+    task {
+        let emptyHierarchyResolver =
+            { new IScopeValueResolver with
+                member _.AdmitsAsync(_principal, key, marker, requestValue, _ct) =
+                    ValueTask<bool>(marker.Value = ScopeMarkers.Principal && key = "tenant" && requestValue = "t1")
+              interface IScopeValueEnumerator with
+                  member _.EnumerateScopeAsync(_principal, key, marker, _ct) =
+                      ValueTask<ScopeValueSet option>(
+                          match marker.Value with
+                          | ScopeMarkers.Principal when key = "tenant" -> Some(Values(Set.singleton "t1"))
+                          | ScopeMarkers.Hierarchy -> Some(Values Set.empty)
+                          | _ -> None
+                      ) }
+
+        let engine = buildEngineWithResolver [ orgReaderRole ] [ orgReaderAssignment ] emptyHierarchyResolver
+        let read = PermissionId.create "reports" "read"
+
+        let! constr =
+            Engine.visibleScopeAsync engine CancellationToken.None testPrincipal read (Map.ofList [ "tenant", "t1" ])
+
+        Assert.Equal(Nothing, constr)
+    }
+
+[<Fact>]
+let ``mayAnyAsync returns false without a resolver when grant scope holds a marker`` () =
+    task {
+        let engine = buildEngine [ orgReaderRole ] [ orgReaderAssignment ]
+        let read = PermissionId.create "reports" "read"
+
+        let! anyEmpty = Engine.mayAnyAsync engine CancellationToken.None testPrincipal read Map.empty
+        Assert.False(anyEmpty)
+    }
+
+[<Fact>]
+let ``filterAsync does not invoke attributesOf when matching grant has no condition`` () =
+    task {
+        let engine = buildEngine [ adminRole ] [ Assignment.create testPrincipal (RoleId "admin") ]
+        let read = PermissionId.create "reports" "read"
+        let mutable attrCalls = 0
+
+        let! visible =
+            Engine.filterAsync
+                engine
+                CancellationToken.None
+                testPrincipal
+                read
+                [ "o1"; "o2" ]
+                scopeOf
+                (fun _ ->
+                    attrCalls <- attrCalls + 1
+                    Map.empty)
+
+        Assert.Equal<string list>([ "o1"; "o2" ], visible)
+        Assert.Equal(0, attrCalls)
+    }

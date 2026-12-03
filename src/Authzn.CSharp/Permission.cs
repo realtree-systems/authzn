@@ -124,12 +124,34 @@ public sealed record PermissionPattern
     /// </summary>
     public bool IsWildcard => Fs.PermissionPatternModule.isWildcard(_fs);
 
-    /// <summary>Whether the pattern covers <paramref name="permission"/>.</summary>
+    /// <summary>
+    /// Whether the pattern covers <paramref name="permission"/>.
+    /// </summary>
     public bool Covers(Permission permission)
     {
         ArgumentNullException.ThrowIfNull(permission);
         return Fs.PermissionPatternModule.covers(permission.ToFs(), _fs);
     }
+
+    /// <summary>
+    /// Whether this pattern and <paramref name="other"/> cover at least one concrete permission in
+    /// common. Use it in a <see cref="GrantPolicy"/> so wildcards such as <c>*</c> or
+    /// <c>*:restart</c> are caught when guarding <c>system:*</c> or <c>system:restart</c>.
+    /// </summary>
+    public bool Overlaps(PermissionPattern other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        return Fs.PermissionPatternModule.overlaps(other.ToFs(), _fs);
+    }
+
+    /// <summary>
+    /// Whether this pattern can match any permission under <paramref name="resourcePrefix"/>: its
+    /// resource is <see cref="PermissionSegment.Any"/>, equals <paramref name="resourcePrefix"/>,
+    /// or starts with <c>resourcePrefix + ":"</c>. Throws <see cref="ArgumentException"/> when
+    /// <paramref name="resourcePrefix"/> is not a valid resource name.
+    /// </summary>
+    public bool MatchesResourcePrefix(string resourcePrefix) =>
+        Fs.PermissionPatternModule.matchesResourcePrefix(resourcePrefix, _fs);
 
     /// <summary>
     /// Parses <c>resource:action</c> with <c>*</c> for either part, or <c>*</c> alone. Throws

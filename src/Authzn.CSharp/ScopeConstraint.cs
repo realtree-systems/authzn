@@ -20,13 +20,54 @@ public abstract record ScopeValueSet
     public sealed record Any : ScopeValueSet;
 
     /// <summary>The key is constrained to a finite set of values.</summary>
-    public sealed record Of(IReadOnlySet<string> Values) : ScopeValueSet;
+    public sealed record Of : ScopeValueSet
+    {
+        private readonly IReadOnlySet<string> _values = new HashSet<string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Creates a finite value set. Throws <see cref="ArgumentNullException"/> when
+        /// <paramref name="Values"/> is null, and <see cref="ArgumentException"/> when it contains
+        /// a null element.
+        /// </summary>
+        public Of(IReadOnlySet<string> Values) => this.Values = Values;
+
+        /// <summary>The admitted values.</summary>
+        public IReadOnlySet<string> Values
+        {
+            get => _values;
+            init => _values = CopyNonNull(value, nameof(Values));
+        }
+
+        /// <summary>Deconstructs the value set into its <paramref name="Values"/>.</summary>
+        public void Deconstruct(out IReadOnlySet<string> Values) => Values = _values;
+    }
 
     /// <summary>The unconstrained value set, an instance of <see cref="Any"/>.</summary>
     public static ScopeValueSet Anything { get; } = new Any();
 
-    /// <summary>A value set restricted to the given values.</summary>
-    public static ScopeValueSet From(IEnumerable<string> values) => new Of(values.ToHashSet());
+    /// <summary>
+    /// A value set restricted to the given values. Throws <see cref="ArgumentNullException"/> when
+    /// <paramref name="values"/> is null, and <see cref="ArgumentException"/> when it contains a
+    /// null element.
+    /// </summary>
+    public static ScopeValueSet From(IEnumerable<string> values) => new Of(CopyNonNull(values, nameof(values)));
+
+    private static HashSet<string> CopyNonNull(IEnumerable<string> values, string paramName)
+    {
+        ArgumentNullException.ThrowIfNull(values, paramName);
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in values)
+        {
+            if (item is null)
+            {
+                throw new ArgumentException("A scope value set cannot contain null.", paramName);
+            }
+
+            set.Add(item);
+        }
+
+        return set;
+    }
 
     internal Fs.ScopeValueSet ToFs() => this switch
     {

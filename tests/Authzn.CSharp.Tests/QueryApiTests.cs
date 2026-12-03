@@ -205,4 +205,61 @@ public class QueryApiTests
         await Assert.ThrowsAsync<NotSupportedException>(() =>
             auth.VisibleScopeAsync("alice", "reports:read", Scope(("tenant", "t1"))));
     }
+
+    [Fact]
+    public async Task VisibleScopeAsync_throws_when_a_relevant_grant_has_an_abac_condition()
+    {
+        var auth = new AuthorizationBuilder()
+            .AddRole("cond", "Conditional", r => r.GrantIf("reports:read", attrs => false))
+            .Assign("alice", "cond")
+            .Build();
+
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            auth.VisibleScopeAsync("alice", "reports:read"));
+    }
+
+    [Fact]
+    public async Task VisibleScopeAsync_narrows_to_partialScope_and_drops_empty_value_sets()
+    {
+        var superAuth = new AuthorizationBuilder()
+            .AddRole("super", "Super", r => r.GrantEverywhere("*:*"))
+            .Assign("root", "super")
+            .Build();
+
+        var narrowed = Assert.IsType<ScopeConstraint.Restricted>(
+            await superAuth.VisibleScopeAsync("root", "reports:read", Scope(("tenant", "acme"))));
+        Assert.Equal(new[] { "acme" }, SortedValues(Assert.Single(narrowed.Clauses)["tenant"]));
+
+        var emptyOrgResolver = new EmptyOrgResolver();
+        var orgAuth = OrgReader(emptyOrgResolver);
+        Assert.IsType<ScopeConstraint.Nothing>(
+            await orgAuth.VisibleScopeAsync("alice", "reports:read", Scope(("tenant", "t1"))));
+    }
+
+    [Fact]
+    public async Task MayAnyAsync_returns_false_without_resolver_when_grant_has_marker()
+    {
+        var auth = new AuthorizationBuilder()
+            .AddRole("org-reader", "Org Reader", r => r.Grant("reports:read", ("tenant", ScopeValue.Principal)))
+            .Assign("alice", "org-reader")
+            .Build();
+
+        Assert.False(await auth.MayAnyAsync("alice", "reports:read"));
+    }
+
+    private sealed class EmptyOrgResolver : ScopeValueResolver
+    {
+        public override ValueTask<bool> AdmitsAsync(
+            PrincipalRef principal, string scopeKey, string marker, string requestValue, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(marker == ScopeMarkers.Principal && scopeKey == "tenant" && requestValue == "t1");
+
+        public override ValueTask<ScopeValueSet?> EnumerateScopeAsync(
+            PrincipalRef principal, string scopeKey, string marker, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(marker switch
+            {
+                ScopeMarkers.Principal when scopeKey == "tenant" => ScopeValueSet.From(new[] { "t1" }),
+                ScopeMarkers.Hierarchy => ScopeValueSet.From(Array.Empty<string>()),
+                _ => null,
+            });
+    }
 }

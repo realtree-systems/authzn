@@ -286,3 +286,51 @@ let ``AuthorizationHost with custom stores`` () =
         let! decision = Engine.evaluateAsync host.Engine CancellationToken.None request
         Assert.True(decision.IsAllowed)
     }
+
+[<Fact>]
+let ``AuthorizationHost.build rejects combining configured roles or assignments with custom stores`` () =
+    let role =
+        RoleBuilder.create "r" "R"
+        |> RoleBuilder.grantEverywhere "a:b"
+        |> RoleBuilder.build
+
+    let roleStore = InMemoryRoleStore() :> IRoleStore
+    let assignmentStore = InMemoryAssignmentStore() :> IAssignmentStore
+
+    Assert.Throws<System.InvalidOperationException>(fun () ->
+        AuthorizationConfig.defaultConfig
+        |> AuthorizationConfig.addRole role
+        |> AuthorizationConfig.useRoleStore roleStore
+        |> AuthorizationHost.build
+        |> ignore)
+    |> ignore
+
+    Assert.Throws<System.InvalidOperationException>(fun () ->
+        AuthorizationConfig.defaultConfig
+        |> AuthorizationConfig.assign "user-1" "r"
+        |> AuthorizationConfig.useAssignmentStore assignmentStore
+        |> AuthorizationHost.build
+        |> ignore)
+    |> ignore
+
+    Assert.Throws<System.InvalidOperationException>(fun () ->
+        AuthorizationConfig.defaultConfig
+        |> AuthorizationConfig.revoke "user-1" "r"
+        |> AuthorizationConfig.useAssignmentStore assignmentStore
+        |> AuthorizationHost.build
+        |> ignore)
+    |> ignore
+
+[<Fact>]
+let ``InMemoryAssignmentStore.Revoke compacts redundant revoked tombstones`` () =
+    let store = InMemoryAssignmentStore()
+    let principal = PrincipalId "jit-user"
+    let role = RoleId "temp"
+
+    for _ in 1..50 do
+        store.Add(Assignment.create principal role)
+        store.Revoke(principal, role)
+
+    let stored = (store :> IAssignmentStore).GetAssignmentsForPrincipalAsync(principal, CancellationToken.None).Result
+    Assert.Single(stored) |> ignore
+    Assert.True(stored.Head.Revoked)
