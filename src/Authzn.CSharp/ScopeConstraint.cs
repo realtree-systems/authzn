@@ -16,7 +16,11 @@ public abstract record ScopeValueSet
 {
     private ScopeValueSet() { }
 
-    /// <summary>The key is unconstrained; any value is admitted.</summary>
+    /// <summary>
+    /// Any value is admitted, but there must be one: in a clause of a
+    /// <see cref="ScopeConstraint.Restricted"/>, the resource must have a value for the key, as in
+    /// <c>key IS NOT NULL</c>.
+    /// </summary>
     public sealed record Any : ScopeValueSet;
 
     /// <summary>The key is constrained to a finite set of values.</summary>
@@ -42,7 +46,7 @@ public abstract record ScopeValueSet
         public void Deconstruct(out IReadOnlySet<string> Values) => Values = _values;
     }
 
-    /// <summary>The unconstrained value set, an instance of <see cref="Any"/>.</summary>
+    /// <summary>The value set that admits any value, an instance of <see cref="Any"/>.</summary>
     public static ScopeValueSet Anything { get; } = new Any();
 
     /// <summary>
@@ -89,8 +93,8 @@ public abstract record ScopeValueSet
 /// <see cref="Authorizer.VisibleScopeAsync"/> so the caller can push it into a query.
 /// <see cref="Everything"/> means no restriction; <see cref="Nothing"/> means no access;
 /// <see cref="Restricted"/> holds one clause per contributing grant. A resource is admitted when it
-/// satisfies any clause, and satisfies a clause when its value for each key in the clause is in
-/// that key's <see cref="ScopeValueSet"/>. A key absent from a clause is unconstrained for it.
+/// satisfies any clause, and satisfies a clause when it has a value for each key in the clause and
+/// that value is in the key's <see cref="ScopeValueSet"/>. A key absent from a clause is unconstrained for it.
 /// </summary>
 public abstract record ScopeConstraint
 {

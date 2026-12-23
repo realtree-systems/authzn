@@ -66,7 +66,8 @@ public sealed class AuthorizationBuilder
 
     /// <summary>
     /// Revokes the assignments of <paramref name="role"/> to <paramref name="principal"/> added
-    /// before this call; an assignment added after it is not revoked.
+    /// before this call; an assignment added after it is not revoked. Does nothing when there is
+    /// none, so check the ids, which are compared as exact, case-sensitive text.
     /// </summary>
     public AuthorizationBuilder Revoke(PrincipalRef principal, RoleRef role)
     {

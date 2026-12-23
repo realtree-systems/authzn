@@ -62,7 +62,7 @@ A grant's scope keys must all be present (with matching values) in the request s
 
 ### ABAC conditions
 
-Pass a plain predicate over the request attributes. Use guarded lookups: a condition that throws counts as `false`, the same as returning `false`. A grant whose condition fails does not apply, but another grant can still allow the request. When no grant allows it and a grant failed only on its condition, the decision is `Denied` with `AttributeEvaluationFailed`.
+Pass a plain predicate over the request attributes. Use guarded lookups: a condition that throws counts as `false`, the same as returning `false`. Require every attribute the condition depends on: `!attrs.ContainsKey("suspended")` passes when the caller supplied no attributes, so test for the value you need instead, such as a `status` of `"active"`. A grant whose condition fails does not apply, but another grant can still allow the request. When no grant allows it and a grant failed only on its condition, the decision is `Denied` with `AttributeEvaluationFailed`.
 
 ```csharp
 var auth = new AuthorizationBuilder()
@@ -87,11 +87,11 @@ var auth = new AuthorizationBuilder()
         notAfter: DateTimeOffset.UtcNow.AddDays(30))
     .Build();
 
-// Revoke at runtime (in-memory stores)
-auth.Revoke("frank", "contractor");
+// Revoke at runtime (in-memory stores). false means there was no such assignment to revoke.
+bool revoked = auth.Revoke("frank", "contractor");
 ```
 
-`notBefore` is inclusive and `notAfter` exclusive; pass `null` to leave either end open. `Authorizer.Revoke` revokes every assignment of the role to the principal in the in-memory assignment store, and throws `InvalidOperationException` when the authorizer uses a custom `AssignmentStore`. `AuthorizationBuilder.Revoke` revokes only the assignments added before it:
+`notBefore` is inclusive and `notAfter` exclusive; pass `null` to leave either end open. `Authorizer.Revoke` revokes every assignment of the role to the principal in the in-memory assignment store, returns `false` when there is none, and throws `InvalidOperationException` when the authorizer uses a custom `AssignmentStore`. `AuthorizationBuilder.Revoke` revokes only the assignments added before it:
 
 ```csharp
 var auth = new AuthorizationBuilder()
@@ -134,7 +134,7 @@ var auth = new AuthorizationBuilder()
 
 ### Revoking one grant
 
-`Authorizer.RevokeGrant(role, grant, revokedBy)` revokes one grant of a role in the in-memory role store, without removing the role. A grant is named by its `PermissionGrant.Key`, a `GrantRef` computed from its permission pattern and scope. The grant's `RevokedAt` becomes the authorizer's current time and its `RevokedBy` the given principal, so a request that only this grant would allow is denied with `GrantNotActive`. A grant that is already revoked keeps its first revocation, and revoking an unknown role or key changes nothing. `ReinstateGrant(role, grant)` clears the revocation, even when the current version of the role does not hold the grant. Both throw `InvalidOperationException` when the authorizer uses a custom `RoleStore`; such a store revokes a grant by returning it with `GrantMetadata.RevokedAt` set, and reinstates it by clearing both `RevokedAt` and `RevokedBy`. A revoked grant stays revoked when `AddRole` replaces the role, even after a version of the role without that grant, until `ReinstateGrant` is called.
+`Authorizer.RevokeGrant(role, grant, revokedBy)` revokes one grant of a role in the in-memory role store, without removing the role. A grant is named by its `PermissionGrant.Key`, a `GrantRef` computed from its permission pattern and scope. The grant's `RevokedAt` becomes the authorizer's current time and its `RevokedBy` the given principal, so a request that only this grant would allow is denied with `GrantNotActive`. A grant that is already revoked keeps its first revocation, and revoking an unknown role or key changes nothing. `ReinstateGrant(role, grant)` clears the revocation, even when the current version of the role does not hold the grant. Both return `false` when nothing matched, so check the result, and both throw `InvalidOperationException` when the authorizer uses a custom `RoleStore`; such a store revokes a grant by returning it with `GrantMetadata.RevokedAt` set, and reinstates it by clearing both `RevokedAt` and `RevokedBy`. A revoked grant stays revoked when `AddRole` replaces the role, even after a version of the role without that grant, until `ReinstateGrant` is called.
 
 ```csharp
 var ops = Role.Define("ops", "Operations", r => r
@@ -183,7 +183,7 @@ await auth.AuthorizeAsync("hana", "prod:deploy"); // Denied (GrantNotActive): in
 
 Each value in a grant's scope is a `ScopeValue`:
 
-- `new ScopeValue.Literal("acme")`: the requested value must be exactly this text.
+- `new ScopeValue.Literal("acme")`: the requested value must be exactly this text. Scope keys and literals, like permission names, marker names, principal ids and role ids, can be in any language but cannot hold invisible, text-direction or control characters, which include the joiners and variation selectors used in some words and emoji. Building the role throws `ArgumentException`.
 - A marker: `ScopeValue.Principal`, `ScopeValue.Hierarchy`, or `new ScopeValue.Marker("name")`.
 
 A marker is resolved at evaluation time by a `ScopeValueResolver`. `AdmitsAsync` receives the marker's name
@@ -209,7 +209,7 @@ await auth.AuthorizeAsync("jake", "profile:edit",
     scope: new Dictionary<string, string> { ["owner"] = "jake" });
 ```
 
-`DelegateScopeResolver` wraps a synchronous delegate, for a resolver that answers from memory. A resolver that needs I/O, such as a database lookup, derives from `ScopeValueResolver`, overrides `AdmitsAsync`, and passes the `CancellationToken` on. The engine can call `AdmitsAsync` once per grant and candidate, so an override that answers from memory returns `ValueTask.FromResult(...)` rather than being an `async` method. The `OrgResolver` under [Querying visible resources](#querying-visible-resources) does both.
+`DelegateScopeResolver` wraps a synchronous delegate, for a resolver that answers from memory. A resolver that needs I/O, such as a database lookup, derives from `ScopeValueResolver`, overrides `AdmitsAsync`, and passes the `CancellationToken` on. If `AdmitsAsync` throws for one grant, `AuthorizeAsync`, `FilterAsync`, `MayAnyAsync` and `AllowedAmongAsync` still try the other grants, and rethrow the exception only when none of them gives the answer. `GrantsAmongAsync` and `VisibleScopeAsync` throw it at once, because their results would otherwise leave out a grant. The engine can call `AdmitsAsync` once per grant and candidate, so an override that answers from memory returns `ValueTask.FromResult(...)` rather than being an `async` method. The `OrgResolver` under [Querying visible resources](#querying-visible-resources) does both.
 
 ## Querying visible resources
 
@@ -259,7 +259,8 @@ switch (constraint)
         break;
     case ScopeConstraint.Restricted r:
         // r.Clauses is a disjunction (OR) of clauses. Each clause maps a key to a ScopeValueSet.Of
-        // holding the allowed values, ANDed across keys; a key the grant leaves open is not in it.
+        // holding the allowed values, ANDed across keys, or to a ScopeValueSet.Any, which means the
+        // resource must have some value for the key (key IS NOT NULL).
         // e.g. { ["tenant"] = Of {"acme"}, ["org"] = Of {"sales-west","sales-east"} }
         // translates to: WHERE tenant = 'acme' AND org IN ('sales-west','sales-east')
         break;
@@ -268,7 +269,7 @@ switch (constraint)
 
 Each clause is narrowed to the `partialScope` you pass, and any clause with an empty value set is dropped as unsatisfiable (returning `Nothing` when none remain), so every `ScopeValueSet.Of` in `Restricted` is guaranteed non-empty. A grant with an ABAC condition cannot be pushed into a query predicate soundly, so `VisibleScopeAsync` throws `NotSupportedException` when a contributing grant has a condition; use `FilterAsync` for such collections.
 
-`VisibleScopeAsync` builds each clause by **enumerating** the grant's scope markers (`hierarchy` → the principal's subtree ids, `principal` → the principal's own value), so override `EnumerateScopeAsync` on your `ScopeValueResolver` for the markers you understand, and make `AdmitsAsync` accept the same values. Return `ScopeValueSet.Anything` for a marker that admits every value; `VisibleScopeAsync` then leaves that key out of the clause (unless `partialScope` constrains it), and a clause with no keys left makes the result `Everything`. A key left out for `Anything` no longer has to be present, so the constraint also matches a resource with no value for that key, which `AuthorizeAsync` denies with `ScopeMismatch`. Return `Anything` only for a key that every resource has, or add a not-null check to your query. In this resolver, `TryGetPrincipalValue` and `OrgSubtreeAsync` stand for your own lookups: the first answers from memory, the second queries a database.
+`VisibleScopeAsync` builds each clause by **enumerating** the grant's scope markers (`hierarchy` → the principal's subtree ids, `principal` → the principal's own value), so override `EnumerateScopeAsync` on your `ScopeValueResolver` for the markers you understand, and make `AdmitsAsync` accept the same values. Return `ScopeValueSet.Anything` for a marker that admits every value; unless `partialScope` constrains the key, the clause then holds a `ScopeValueSet.Any` for it, which means the resource must have some value for the key, because `AuthorizeAsync` denies a resource that lacks a key of the grant's scope. In this resolver, `TryGetPrincipalValue` and `OrgSubtreeAsync` stand for your own lookups: the first answers from memory, the second queries a database.
 
 ```csharp
 public sealed class OrgResolver : ScopeValueResolver
@@ -320,7 +321,7 @@ A marker that `EnumerateScopeAsync` returns `null` for cannot be pushed down sou
 
 `AllowedAmongAsync` returns the members of a list of permissions that the principal holds in one scope, for example to decide which actions a page offers. A permission is in the result exactly when `AuthorizeAsync` would allow it on its own, and the principal's assignments are read once for the whole list. A string that is not a concrete `resource:action` permission, including a wildcard such as `invoices:*`, is left out without an exception.
 
-`GrantsAmongAsync` returns, for each permission the principal holds, every grant that allows it and the role that carries it, in assignment and grant order; its keys are `AllowedAmongAsync`'s result. `AuthorizeAsync` names only the first such grant. `GrantSource.IsWildcard` tells a grant that names the permission from one that covers it through `*`.
+`GrantsAmongAsync` returns, for each permission the principal holds, every grant that allows it and the role that carries it, in assignment and grant order; its keys are `AllowedAmongAsync`'s result (except that it always throws an exception from the scope resolver). `AuthorizeAsync` names only the first such grant. `GrantSource.IsWildcard` tells a grant that names the permission from one that covers it through `*`.
 
 ```csharp
 // Which of these may Kim do in tenant acme? One read of Kim's assignments answers all three.
@@ -390,13 +391,15 @@ app.MapGet("/invoices/{id}", (string id, HttpContext http, InvoiceService invoic
 
 `GetAsync` throws `UnauthorizedAccessException` for a denied request, which ASP.NET Core answers with `500` unless your exception handling maps it to `403`.
 
-`AddAuthzn` runs the builder action during the call, builds the authorizer, and registers the `Authorizer` and the `GrantPolicyChain` (and the core's `AuthorizationHost`, `AuthorizationEngine` and `IGrantPolicyChain`) as singletons. For stores backed by a database, see [Custom persistence](#custom-persistence).
+`AddAuthzn` runs the builder action during the call, builds the authorizer, and registers the `Authorizer` and the `GrantPolicyChain` (and the core's `AuthorizationHost`, `AuthorizationEngine` and `IGrantPolicyChain`) as singletons. Call it once per service collection: a second call throws `InvalidOperationException`, because it would replace the roles and assignments of the first. A test that replaces the configuration removes the core's `AuthorizationHost` registration first (`services.RemoveAll<RealTree.Authzn.AuthorizationHost>()`, with `using Microsoft.Extensions.DependencyInjection.Extensions;`). For stores backed by a database, see [Custom persistence](#custom-persistence).
 
 ## Custom persistence
 
 Derive from `RoleStore` and `AssignmentStore` - they return nullable types and `IReadOnlyList<T>`, never F# options or lists. The engine calls them for every request, possibly on several threads at once, and does not cache the results, so the overrides must be safe for concurrent calls. `GetAssignmentsForPrincipalAsync` may return revoked or expired assignments; the engine skips them. `Assignment.Create` and `ForWindow` always return an unrevoked assignment, so call `AsRevoked()` on it when the stored row is revoked. The order of the returned assignments decides which role an `Allowed` decision names when more than one role allows the request. `GetRoleAsync` returns `null` for an unknown role, and the engine skips that assignment. Both receive the `CancellationToken` passed to the `Authorizer` method; pass it on to your database calls.
 
 A store replaces the builder's in-memory store: combining `UseRoleStore` with `AddRole`, or `UseAssignmentStore` with `Assign`, `AssignForWindow` or `Revoke`, throws `InvalidOperationException` at `Build()`.
+
+A stored grant whose scope holds an invisible, text-direction or control character stops its whole role from loading, even when that grant is revoked, so remove such rows from your storage.
 
 ```csharp
 using RealTree.Authzn.CSharp;
@@ -495,7 +498,7 @@ services.AddAuthzn<DbRoleStore, DbAssignmentStore>((provider, authz) =>
 
 ## Write-time grant policies
 
-`GrantPolicy` is a write-time check for code that adds grants; neither the engine nor `RoleBuilder` calls it. Register policies with `services.AddGrantPolicy<T>()`. The `GrantPolicyChain` that `AddAuthzn` registers runs them in registration order, passing its `CancellationToken` to each, and returns the first decision that is not `Allow` without calling the rest, or `Allow` when every policy allows. `new GrantPolicyChain(policies)` builds one without dependency injection.
+`GrantPolicy` is a write-time check for code that adds grants; neither the engine nor `RoleBuilder` calls it. Register policies with `services.AddGrantPolicy<T>()`. The `GrantPolicyChain` that `AddAuthzn` registers runs those in registration order, then any registered as `GrantPolicy` (`services.AddSingleton<GrantPolicy, MyPolicy>()`), passing its `CancellationToken` to each, and returns the first decision that is not `Allow` without calling the rest, or `Allow` when every policy allows. Register each policy once, in one of these two ways, and as a singleton, because the chain is one. A policy registered only as its own type does not run, because the container cannot list it as a policy, and neither does one registered as `GrantPolicy` when the core library's F# `AddAuthzn` is used instead of this one. `new GrantPolicyChain(policies)` builds one without dependency injection.
 
 ```csharp
 public sealed class SandboxPolicy : GrantPolicy

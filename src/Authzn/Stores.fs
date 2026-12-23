@@ -31,6 +31,9 @@ type InMemoryRoleStore() =
 
         roles <- roles.Add(role.Id, role)
 
+    let holds (key: GrantKey) (role: Role) =
+        role.Grants |> List.exists (fun g -> GrantKey.forGrant g = key)
+
     /// Returns the role with <c>transform</c> applied to the metadata of the grants with this key.
     let mapGrant (key: GrantKey) (transform: GrantMetadata -> GrantMetadata) (role: Role) =
         { role with
@@ -46,7 +49,8 @@ type InMemoryRoleStore() =
     /// both None inherits the revocation of the grant with the same <see cref="GrantKey.forGrant"/>
     /// in any earlier version of the role, until <see cref="InMemoryGrantStore"/> or
     /// AuthorizationHost.ReinstateGrant reinstates it. Throws ArgumentException when two grants have
-    /// the same permission pattern and scope (see <see cref="Role.validate"/>).
+    /// the same permission pattern and scope, or for any other reason that
+    /// <see cref="Role.validate"/> rejects the role.
     member _.Add(role: Role) =
         Role.validate role
 
@@ -70,11 +74,11 @@ type InMemoryRoleStore() =
 
     /// Sets RevokedAt and RevokedBy on the grant of the role with this key, unless it is already
     /// revoked. Holds the write lock from the read to the write, so a concurrent change cannot
-    /// be lost. Does nothing when the role or the key is not found.
+    /// be lost. Returns false, changing nothing, when the role does not hold a grant with this key.
     member internal _.RevokeGrant(id: RoleId, key: GrantKey, revokedBy: PrincipalId, at: DateTimeOffset) =
         lock sync (fun () ->
             match roles.TryFind id with
-            | Some role ->
+            | Some role when role |> holds key ->
                 role
                 |> mapGrant key (fun m ->
                     if isRevoked m then
@@ -84,14 +88,17 @@ type InMemoryRoleStore() =
                             RevokedAt = Some at
                             RevokedBy = Some revokedBy })
                 |> store
-            | None -> ())
+
+                true
+            | _ -> false)
 
     /// Clears the revocation of the grant with this key, under the write lock, whether or not the
-    /// current version of the role holds the grant. Does nothing when the role is not found.
+    /// current version of the role holds the grant. Returns false when the role holds no grant with
+    /// this key and no revocation is recorded for it.
     member internal _.ReinstateGrant(id: RoleId, key: GrantKey) =
         lock sync (fun () ->
             match roles.TryFind id with
-            | Some role ->
+            | Some role when role |> holds key || revocations.ContainsKey((id, key)) ->
                 revocations <- revocations.Remove((id, key))
 
                 role
@@ -100,13 +107,16 @@ type InMemoryRoleStore() =
                         RevokedAt = None
                         RevokedBy = None })
                 |> store
-            | None -> ())
+
+                true
+            | _ -> false)
 
     interface IRoleStore with
         member _.GetRoleAsync(id, _cancellationToken) = Task.FromResult(roles.TryFind id)
 
 /// IAssignmentStore over an immutable Map from PrincipalId to that principal's assignments, which
-/// GetAssignmentsForPrincipalAsync returns in the order they were added. Writers replace the map
+/// GetAssignmentsForPrincipalAsync returns in the order they were added, except that Revoke moves the
+/// revoked assignment to the end. Writers replace the map
 /// under a lock and readers take the current map without locking, so Add and Revoke can run while
 /// other threads call GetAssignmentsForPrincipalAsync.
 type InMemoryAssignmentStore() =
@@ -130,33 +140,21 @@ type InMemoryAssignmentStore() =
         lock sync (fun () ->
             assignments <- assignments.Add(assignment.Principal, assignmentsOf assignment.Principal @ [ assignment ]))
 
-    /// Sets Revoked on every assignment of the role to the principal. Does nothing when there is
-    /// none.
-    member _.Revoke(principal: PrincipalId, role: RoleId) =
+    /// Replaces the principal's assignments of the role with one revoked assignment, so repeated
+    /// assigning and revoking does not grow the list. Assignments of other roles are left as they
+    /// are. Returns false, changing nothing, when the principal has no assignment of the role.
+    member _.Revoke(principal: PrincipalId, role: RoleId) : bool =
         PrincipalId.validate (nameof principal) principal
         RoleId.validate (nameof role) role
 
         lock sync (fun () ->
-            match assignments.TryFind principal with
-            | Some existing ->
-                let mutable keptRevoked = false
+            let ofRole, others = assignmentsOf principal |> List.partition (fun a -> a.Role = role)
 
-                let revoked =
-                    existing
-                    |> List.choose (fun a ->
-                        let updated = if a.Role = role && not a.Revoked then Assignment.revoke a else a
-
-                        if updated.Revoked then
-                            if keptRevoked then
-                                None
-                            else
-                                keptRevoked <- true
-                                Some updated
-                        else
-                            Some updated)
-
-                assignments <- assignments.Add(principal, revoked)
-            | None -> ())
+            match ofRole with
+            | first :: _ ->
+                assignments <- assignments.Add(principal, others @ [ Assignment.revoke first ])
+                true
+            | [] -> false)
 
     interface IAssignmentStore with
         member _.GetAssignmentsForPrincipalAsync(principal, _cancellationToken) =
@@ -167,7 +165,8 @@ type InMemoryAssignmentStore() =
 /// RevokedAt and RevokedBy set or cleared, under the role store's write lock, so concurrent calls
 /// on grants of one role do not lose each other's changes. Reinstating also clears the revocation of
 /// a grant that the current version of the role does not hold. Otherwise an unknown role or key leaves
-/// the store unchanged, and a grant that is already revoked keeps its RevokedAt and RevokedBy.
+/// the store unchanged and returns false, and a grant that is already revoked keeps its RevokedAt and
+/// RevokedBy.
 type InMemoryGrantStore(roleStore: InMemoryRoleStore) =
 
     member internal _.Revoke(roleId: RoleId, grantKey: GrantKey, revokedBy: PrincipalId, at: DateTimeOffset) =
@@ -183,9 +182,7 @@ type InMemoryGrantStore(roleStore: InMemoryRoleStore) =
 
     interface IGrantStore with
         member store.RevokeGrantAsync(roleId, grantKey, revokedBy, at, _cancellationToken) =
-            store.Revoke(roleId, grantKey, revokedBy, at)
-            Task.CompletedTask
+            Task.FromResult(store.Revoke(roleId, grantKey, revokedBy, at))
 
         member store.ReinstateGrantAsync(roleId, grantKey, _cancellationToken) =
-            store.Reinstate(roleId, grantKey)
-            Task.CompletedTask
+            Task.FromResult(store.Reinstate(roleId, grantKey))

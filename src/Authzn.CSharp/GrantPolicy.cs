@@ -125,7 +125,8 @@ public abstract class GrantPolicy : Fs.IGrantPolicy
 /// <see cref="GrantPolicyDecision.Allow"/>, without calling the policies after it, or
 /// <see cref="GrantPolicyDecision.Allow"/> when every policy allows or there is none.
 /// <c>AddAuthzn</c> registers one as a singleton over the policies registered with
-/// <c>AddGrantPolicy&lt;T&gt;</c>, in registration order. Nothing in Authzn calls it; your
+/// <c>AddGrantPolicy&lt;T&gt;</c>, in registration order, followed by those registered as
+/// <see cref="GrantPolicy"/>. Nothing in Authzn calls it; your
 /// grant-write code calls <see cref="EvaluateAsync"/> and enforces the decision. A caller with no
 /// consent step should treat <see cref="GrantPolicyDecision.RequireConsent"/> as
 /// <see cref="GrantPolicyDecision.Reject"/>.

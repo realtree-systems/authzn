@@ -218,7 +218,7 @@ let ``revoking one role does not affect other roles for same principal`` () =
         let! readBefore = Engine.evaluateAsync engine CancellationToken.None readRequest
         Assert.Equal(Allowed(RoleId "reader", PermissionPattern.parse "documents:read"), readBefore)
 
-        host.Revoke(testPrincipal, RoleId "reader")
+        host.Revoke(testPrincipal, RoleId "reader") |> ignore
 
         let! readAfter = Engine.evaluateAsync engine CancellationToken.None readRequest
         Assert.Equal(Allowed(RoleId "writer", PermissionPattern.parse "documents:read"), readAfter)
@@ -276,7 +276,7 @@ let ``AuthorizationHost.Revoke throws with custom assignment store`` () =
         |> AuthorizationHost.build
 
     Assert.Throws<InvalidOperationException>(fun () ->
-        host.Revoke(PrincipalId "u", RoleId "r"))
+        host.Revoke(PrincipalId "u", RoleId "r") |> ignore)
 
 [<Fact>]
 let ``extra scope keys in request do not prevent match`` () =

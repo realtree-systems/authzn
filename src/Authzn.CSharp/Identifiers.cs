@@ -7,8 +7,8 @@ namespace RealTree.Authzn.CSharp;
 /// Identifies a principal (user, service, or group). Converts implicitly from <see cref="string"/>
 /// so call sites can pass a plain id; <see cref="Value"/> and <see cref="ToString"/> return the id.
 /// Throws <see cref="ArgumentException"/> when constructed from <see langword="null"/>, an empty
-/// string, or text with leading or trailing whitespace, or when <c>default(PrincipalRef)</c> is
-/// passed to an <see cref="Authorizer"/> or builder method.
+/// string, text with leading or trailing whitespace, or text that holds an invisible, text-direction
+/// or control character, or when <c>default(PrincipalRef)</c> is passed to an <see cref="Authorizer"/> or builder method.
 /// There is no implicit conversion back to <see cref="string"/>, so swapped arguments such as
 /// <c>AuthorizeAsync(permission, principal)</c> fail to compile.
 /// </summary>
@@ -18,7 +18,8 @@ public readonly record struct PrincipalRef
 
     /// <summary>
     /// Creates a <see cref="PrincipalRef"/>. Throws <see cref="ArgumentException"/> when
-    /// <paramref name="Value"/> is null, empty, whitespace, or has leading or trailing whitespace.
+    /// <paramref name="Value"/> is null, empty, whitespace, has leading or trailing whitespace, or
+    /// holds an invisible, text-direction or control character.
     /// </summary>
     public PrincipalRef(string Value) => _value = Fs.PrincipalIdModule.create(Value).Value;
 
@@ -46,8 +47,8 @@ public readonly record struct PrincipalRef
 /// <summary>
 /// Identifies a role. Converts implicitly from <see cref="string"/>; <see cref="Value"/> and
 /// <see cref="ToString"/> return the id. Throws <see cref="ArgumentException"/> when constructed
-/// from <see langword="null"/>, an empty string, or text with leading or trailing whitespace, or
-/// when <c>default(RoleRef)</c> is passed to an <see cref="Authorizer"/> or builder method.
+/// from <see langword="null"/>, an empty string, text with leading or trailing whitespace, or text
+/// that holds an invisible, text-direction or control character, or when <c>default(RoleRef)</c> is passed to an <see cref="Authorizer"/> or builder method.
 /// There is no implicit conversion back to <see cref="string"/>, for the reason given on
 /// <see cref="PrincipalRef"/>.
 /// </summary>
@@ -57,7 +58,8 @@ public readonly record struct RoleRef
 
     /// <summary>
     /// Creates a <see cref="RoleRef"/>. Throws <see cref="ArgumentException"/> when
-    /// <paramref name="Value"/> is null, empty, whitespace, or has leading or trailing whitespace.
+    /// <paramref name="Value"/> is null, empty, whitespace, has leading or trailing whitespace, or
+    /// holds an invisible, text-direction or control character.
     /// </summary>
     public RoleRef(string Value) => _value = Fs.RoleIdModule.create(Value).Value;
 
@@ -95,8 +97,8 @@ public readonly record struct GrantRef
     private readonly string? _value;
 
     /// <summary>
-    /// Creates a <see cref="GrantRef"/>. Throws <see cref="ArgumentException"/> when
-    /// <paramref name="Value"/> is null, empty, whitespace, or has leading or trailing whitespace.
+    /// Creates a <see cref="GrantRef"/> from the 64 hex digits of a grant's key. Upper-case digits
+    /// are converted to lowercase. Throws <see cref="ArgumentException"/> for any other text.
     /// </summary>
     public GrantRef(string Value) => _value = Fs.GrantKeyModule.create(Value).Value;
 

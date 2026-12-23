@@ -16,8 +16,7 @@ module RoleBuilder =
               Grants: PermissionGrant list }
 
     /// Creates a new role builder state with the given id and name, and no grants. Throws
-    /// ArgumentException when the id is null, empty, whitespace, or has leading or trailing
-    /// whitespace.
+    /// ArgumentException when the id is not a valid role id (see <see cref="RoleId.create"/>).
     let create (id: string) (name: string) : State =
         ArgumentNullException.ThrowIfNull(name, nameof name)
         { Id = RoleId.create id; Name = name; Grants = [] }
@@ -112,7 +111,8 @@ module RoleBuilder =
 
     /// Builds a Role from the state, with its grants in the order they were added, which is the
     /// order Engine.evaluateAsync checks them. Throws ArgumentException when two grants have the
-    /// same permission pattern and scope (see <see cref="Role.validate"/>).
+    /// same permission pattern and scope, or when a scope key or value holds an invisible,
+    /// text-direction or control character (see <see cref="Role.validate"/>).
     let build (state: State) : Role =
         let role: Role =
             { Id = state.Id
@@ -204,7 +204,8 @@ module AuthorizationConfig =
             HasConfiguredAssignments = true }
 
     /// Revokes the principal's assignments of the role configured so far. An assignment added later
-    /// in the pipeline is not revoked.
+    /// in the pipeline is not revoked. Does nothing when there is none, so check the ids, which are
+    /// compared as exact, case-sensitive text.
     let revoke (principal: string) (role: string) (config: AuthorizationConfig) =
         let principal, role = PrincipalId.create principal, RoleId.create role
 
@@ -267,8 +268,9 @@ type AuthorizationHost internal (engine: AuthorizationEngine) =
         | _ -> invalidOp "AddAssignment is only supported with InMemoryAssignmentStore"
 
     /// Revokes every assignment of the role to the principal in the in-memory assignment store.
-    /// Throws InvalidOperationException if not using InMemoryAssignmentStore.
-    member _.Revoke(principal: PrincipalId, role: RoleId) =
+    /// Returns false when there is none, so nothing was revoked; ids are compared as exact,
+    /// case-sensitive text. Throws InvalidOperationException if not using InMemoryAssignmentStore.
+    member _.Revoke(principal: PrincipalId, role: RoleId) : bool =
         match engine.AssignmentStore with
         | :? InMemoryAssignmentStore as store -> store.Revoke(principal, role)
         | _ -> invalidOp "Revoke is only supported with InMemoryAssignmentStore"
@@ -276,9 +278,11 @@ type AuthorizationHost internal (engine: AuthorizationEngine) =
     /// Revokes the grant of the role whose <see cref="GrantKey.forGrant"/> is <c>grantKey</c> in
     /// the in-memory role store, setting RevokedBy to <c>revokedBy</c> and RevokedAt to the engine's
     /// current time, as InMemoryGrantStore.RevokeGrantAsync does: a grant that is already revoked
-    /// keeps its first revocation, and an unknown role or key changes nothing. Throws
-    /// InvalidOperationException if not using InMemoryRoleStore.
-    member _.RevokeGrant(role: RoleId, grantKey: GrantKey, revokedBy: PrincipalId) =
+    /// keeps its first revocation. Returns true when the role holds the grant, which is then
+    /// revoked, and false when nothing matched, so nothing was revoked. Throws ArgumentException for a
+    /// key that <see cref="GrantKey.create"/> would not return, and InvalidOperationException if not
+    /// using InMemoryRoleStore.
+    member _.RevokeGrant(role: RoleId, grantKey: GrantKey, revokedBy: PrincipalId) : bool =
         match engine.RoleStore with
         | :? InMemoryRoleStore as store ->
             InMemoryGrantStore(store).Revoke(role, grantKey, revokedBy, engine.TimeProvider.GetUtcNow())
@@ -287,8 +291,10 @@ type AuthorizationHost internal (engine: AuthorizationEngine) =
     /// Clears RevokedAt and RevokedBy on the grant of the role whose key is <c>grantKey</c> in the
     /// in-memory role store, so it is active again unless its ExpiresAt has passed. A
     /// revocation is cleared even when the current version of the role does not hold the grant.
-    /// Otherwise an unknown role or key changes nothing. Throws InvalidOperationException if not using InMemoryRoleStore.
-    member _.ReinstateGrant(role: RoleId, grantKey: GrantKey) =
+    /// Returns false, changing nothing, when neither the role nor a recorded revocation has the key.
+    /// Throws ArgumentException for a key that <see cref="GrantKey.create"/> would not return, and
+    /// InvalidOperationException if not using InMemoryRoleStore.
+    member _.ReinstateGrant(role: RoleId, grantKey: GrantKey) : bool =
         match engine.RoleStore with
         | :? InMemoryRoleStore as store -> InMemoryGrantStore(store).Reinstate(role, grantKey)
         | _ -> invalidOp "ReinstateGrant is only supported with InMemoryRoleStore"

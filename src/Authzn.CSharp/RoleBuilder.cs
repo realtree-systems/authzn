@@ -69,7 +69,9 @@ public sealed class RoleBuilder
     /// confines the grant, so <paramref name="scope"/> may be <see langword="null"/>, but an empty
     /// <paramref name="scope"/> throws <see cref="ArgumentException"/>, because a scope that comes
     /// out empty has usually lost its keys. Use guarded lookups (<c>attrs.TryGetValue(...)</c>); a
-    /// condition that throws counts as false. When the condition fails and no other grant allows
+    /// condition that throws counts as false. Require the attributes the condition depends on: one
+    /// that only tests for absence, such as <c>attrs =&gt; !attrs.ContainsKey("suspended")</c>, passes
+    /// when the caller supplied no attributes. When the condition fails and no other grant allows
     /// the request,
     /// <see cref="Authorizer.AuthorizeAsync(AuthorizationRequest, System.Threading.CancellationToken)"/>
     /// returns <see cref="DenyReason.AttributeEvaluationFailed"/>. Throws
@@ -108,6 +110,8 @@ public sealed class RoleBuilder
     /// Builds the configured <see cref="Role"/>. Throws <see cref="ArgumentException"/> when two
     /// grants have the same permission pattern and scope, because they would share a
     /// <see cref="GrantRef"/>; merge their conditions into one grant or move one to another role.
+    /// Also throws it when a scope key or literal holds an invisible, text-direction or control
+    /// character, or text that is not well-formed UTF-16.
     /// </summary>
     public Role Build() => new(Fs.RoleBuilder.build(_state));
 

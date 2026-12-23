@@ -1,6 +1,7 @@
 namespace RealTree.Authzn
 
 open System
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
@@ -110,6 +111,12 @@ module Engine =
             with _ ->
                 false
 
+    /// True when the caller cancelled the call, so the exception must reach the caller at once. A
+    /// resolver's own timeout is also an OperationCanceledException, but the token is then not
+    /// cancelled, and it counts as a resolver failure.
+    let private isCancellation (cancellationToken: CancellationToken) (error: exn) =
+        cancellationToken.IsCancellationRequested && error :? OperationCanceledException
+
     /// Evaluates an authorization request against the configured stores. Returns Denied
     /// NoAssignments when the assignment store returns no assignments for the principal, and Denied
     /// AssignmentNotActive when none is active at the engine's current UTC time. Otherwise the
@@ -122,6 +129,12 @@ module Engine =
     /// matched on permission, metadata and scope, but its condition failed), GrantNotActive (a
     /// revoked or expired grant matches on permission and scope), ScopeMismatch (a grant covers the
     /// permission), and NoMatchingPermission.
+    ///
+    /// When the scope resolver throws for a grant, the other grants are still tried. If one allows,
+    /// the request is allowed; otherwise the first resolver exception is rethrown, because the grant
+    /// it was thrown for might have allowed the request. A resolver exception for a revoked or
+    /// expired grant cannot change the decision and only means GrantNotActive is not reported for
+    /// that grant. Cancellation of <c>cancellationToken</c> is always thrown at once.
     let evaluateAsync
         (engine: AuthorizationEngine)
         (cancellationToken: CancellationToken)
@@ -154,6 +167,7 @@ module Engine =
                     let mutable allowed: AuthorizationDecision option = None
                     let mutable conditionFailed = false
                     let mutable permissionMatch = false
+                    let mutable resolverFailure: ExceptionDispatchInfo option = None
                     let inactiveGrants = ResizeArray<PermissionGrant>()
 
                     for assignment in activeAssignments do
@@ -169,13 +183,21 @@ module Engine =
                                         if not (GrantMetadata.isActiveAt now grant.Metadata) then
                                             inactiveGrants.Add grant
                                         else
-                                            let! scopeMatches =
-                                                Permissions.scopeMatchesAsync
-                                                    request.Principal
-                                                    engine.ScopeResolver
-                                                    grant.Scope
-                                                    request.Scope
-                                                    cancellationToken
+                                            let mutable scopeMatches = false
+
+                                            try
+                                                let! matches =
+                                                    Permissions.scopeMatchesAsync
+                                                        request.Principal
+                                                        engine.ScopeResolver
+                                                        grant.Scope
+                                                        request.Scope
+                                                        cancellationToken
+
+                                                scopeMatches <- matches
+                                            with error when not (isCancellation cancellationToken error) ->
+                                                if resolverFailure.IsNone then
+                                                    resolverFailure <- Some(ExceptionDispatchInfo.Capture error)
 
                                             if scopeMatches then
                                                 if conditionPasses grant.Condition request.Attributes then
@@ -183,6 +205,9 @@ module Engine =
                                                 else
                                                     conditionFailed <- true
                             | _ -> ()
+
+                    if allowed.IsNone && resolverFailure.IsSome then
+                        resolverFailure.Value.Throw()
 
                     match allowed with
                     | Some decision -> return decision
@@ -192,16 +217,21 @@ module Engine =
                         let mutable i = 0
 
                         while not inactiveScopeMatch && i < inactiveGrants.Count do
-                            let! matches =
-                                Permissions.scopeMatchesAsync
-                                    request.Principal
-                                    engine.ScopeResolver
-                                    inactiveGrants[i].Scope
-                                    request.Scope
-                                    cancellationToken
+                            // This only chooses the deny reason, so a resolver failure must not
+                            // turn the denial into an exception.
+                            try
+                                let! matches =
+                                    Permissions.scopeMatchesAsync
+                                        request.Principal
+                                        engine.ScopeResolver
+                                        inactiveGrants[i].Scope
+                                        request.Scope
+                                        cancellationToken
 
-                            if matches then
-                                inactiveScopeMatch <- true
+                                if matches then
+                                    inactiveScopeMatch <- true
+                            with error when not (isCancellation cancellationToken error) ->
+                                ()
 
                             i <- i + 1
 
@@ -219,7 +249,9 @@ module Engine =
     /// would return Allowed for it, that is when some active grant covers it, matches the scope and
     /// has no condition or a passing one. The assignment store is read once and the role store at
     /// most once per active assignment, however many candidates there are; the walk stops once
-    /// every candidate is held.
+    /// every candidate is held. When the scope resolver throws for a grant, the other grants are
+    /// still tried, and the exception is rethrown when a candidate that the grant covers is not held
+    /// through another one.
     let allowedAmongAsync
         (engine: AuthorizationEngine)
         (cancellationToken: CancellationToken)
@@ -236,6 +268,9 @@ module Engine =
             let now = engine.TimeProvider.GetUtcNow()
             let held = System.Collections.Generic.HashSet<PermissionId>()
             let pending = System.Collections.Generic.List<PermissionId>(Seq.distinct candidates)
+            // The candidates covered by a grant whose scope the resolver failed to check, each with
+            // the first such failure.
+            let undecided = System.Collections.Generic.Dictionary<PermissionId, ExceptionDispatchInfo>()
 
             for assignment in
                 assignments
@@ -253,8 +288,19 @@ module Engine =
                                 && GrantMetadata.isActiveAt now grant.Metadata
                                 && pending.Exists(fun candidate -> PermissionPattern.covers candidate grant.Permission)
                             then
-                                let! scopeMatches =
-                                    Permissions.scopeMatchesAsync principal engine.ScopeResolver grant.Scope scope cancellationToken
+                                let mutable scopeMatches = false
+
+                                try
+                                    let! matches =
+                                        Permissions.scopeMatchesAsync principal engine.ScopeResolver grant.Scope scope cancellationToken
+
+                                    scopeMatches <- matches
+                                with error when not (isCancellation cancellationToken error) ->
+                                    let failure = ExceptionDispatchInfo.Capture error
+
+                                    for candidate in pending do
+                                        if PermissionPattern.covers candidate grant.Permission then
+                                            undecided.TryAdd(candidate, failure) |> ignore
 
                                 if scopeMatches && conditionPasses grant.Condition attributes then
                                     for index in pending.Count - 1 .. -1 .. 0 do
@@ -263,13 +309,20 @@ module Engine =
                                             pending.RemoveAt index
                     | _ -> ()
 
+            for candidate in pending do
+                match undecided.TryGetValue candidate with
+                | true, failure -> failure.Throw()
+                | _ -> ()
+
             return Set.ofSeq held
         }
 
     /// Returns, for each candidate the principal holds in the scope, every grant that admits it and
     /// the role that carries each one, in assignment and grant order. A grant admits a candidate
     /// when it is active, covers the candidate, matches the scope and has no condition or a passing
-    /// one. The key set equals allowedAmongAsync's result for the same arguments.
+    /// one. The key set equals allowedAmongAsync's result for the same arguments. The result lists
+    /// every admitting grant, so an exception from the scope resolver is not deferred as it is
+    /// there: it is thrown even when another grant admits the candidate.
     ///
     /// evaluateAsync names only the first allowing grant, so for a principal holding "*:*" through
     /// one role and "invoices:approve" through another, its Allowed decision names whichever role's
@@ -362,8 +415,10 @@ module Engine =
     /// is kept when some active grant that covers the permission, from the principal's active
     /// assignments, matches <c>scopeOf candidate</c> and has no condition or a condition that
     /// returns true for <c>attributesOf candidate</c>; a condition that throws counts as false. The
-    /// stores are read once per call, however many candidates there are. Throws
-    /// OperationCanceledException between candidates once <c>cancellationToken</c> is cancelled.
+    /// stores are read once per call, however many candidates there are. When the scope resolver
+    /// throws for a grant, the candidate's other grants are still tried, and the exception is
+    /// rethrown when none of them admits it. Throws OperationCanceledException between candidates
+    /// once <c>cancellationToken</c> is cancelled.
     let filterAsync
         (engine: AuthorizationEngine)
         (cancellationToken: CancellationToken)
@@ -384,14 +439,23 @@ module Engine =
                     Names.checkScopeBag (nameof scopeOf) scope
                     let attributes = lazy (attributesOf item)
                     let mutable admitted = false
+                    let mutable resolverFailure: ExceptionDispatchInfo option = None
                     let mutable remaining = grants
 
                     while not admitted && not remaining.IsEmpty do
                         let grant = remaining.Head
                         remaining <- remaining.Tail
 
-                        let! scopeMatches =
-                            Permissions.scopeMatchesAsync principal engine.ScopeResolver grant.Scope scope cancellationToken
+                        let mutable scopeMatches = false
+
+                        try
+                            let! matches =
+                                Permissions.scopeMatchesAsync principal engine.ScopeResolver grant.Scope scope cancellationToken
+
+                            scopeMatches <- matches
+                        with error when not (isCancellation cancellationToken error) ->
+                            if resolverFailure.IsNone then
+                                resolverFailure <- Some(ExceptionDispatchInfo.Capture error)
 
                         if scopeMatches then
                             let passes =
@@ -404,6 +468,8 @@ module Engine =
 
                     if admitted then
                         kept.Add item
+                    elif resolverFailure.IsSome then
+                        resolverFailure.Value.Throw()
 
             return List.ofSeq kept
         }
@@ -417,7 +483,9 @@ module Engine =
     /// <see cref="filterAsync"/> over the resources then returns an empty list. ABAC conditions are
     /// not evaluated, because the call has no resource attributes to pass them, so it can also
     /// return true for a grant whose condition would fail. Do not use it as the only check before
-    /// acting on a resource or returning one; use evaluateAsync or filterAsync for that.
+    /// acting on a resource or returning one; use evaluateAsync or filterAsync for that. When the
+    /// scope resolver throws for a grant, the other grants are still tried, and the exception is
+    /// rethrown when none of them admits partialScope.
     let mayAnyAsync
         (engine: AuthorizationEngine)
         (cancellationToken: CancellationToken)
@@ -429,6 +497,7 @@ module Engine =
             Names.checkScopeBag (nameof partialScope) partialScope
             let! grants = activeGrantsForAsync engine cancellationToken principal permission
             let mutable found = false
+            let mutable resolverFailure: ExceptionDispatchInfo option = None
             let mutable remaining = grants
 
             while not found && not remaining.IsEmpty do
@@ -444,11 +513,18 @@ module Engine =
                            | ScopeValue.Literal _ -> false)
 
                 if not hasUnresolvableMarker then
-                    let! admits =
-                        Permissions.scopeAdmitsAsync principal engine.ScopeResolver grant.Scope partialScope cancellationToken
+                    try
+                        let! admits =
+                            Permissions.scopeAdmitsAsync principal engine.ScopeResolver grant.Scope partialScope cancellationToken
 
-                    if admits then
-                        found <- true
+                        if admits then
+                            found <- true
+                    with error when not (isCancellation cancellationToken error) ->
+                        if resolverFailure.IsNone then
+                            resolverFailure <- Some(ExceptionDispatchInfo.Capture error)
+
+            if not found && resolverFailure.IsSome then
+                resolverFailure.Value.Throw()
 
             return found
         }
@@ -459,14 +535,13 @@ module Engine =
     /// assignments, that admit partialScope as in <see cref="mayAnyAsync"/>; with none, the result
     /// is Nothing. Each becomes one clause, in which a literal becomes a one-element set and a
     /// marker becomes the set that the engine's resolver, as an <see cref="IScopeValueEnumerator"/>,
-    /// returns for it, narrowed to <c>partialScope</c>'s values; AnyValue keys not in partialScope
-    /// are dropped, clauses with an empty value set are dropped as unsatisfiable (yielding Nothing
-    /// when none remain), and an empty clause makes the result Everything. Every ScopeValueSet in a
-    /// Restricted result is non-empty.
-    ///
-    /// A key dropped for AnyValue no longer has to be present, so the result also admits a resource
-    /// with no value for that key, which <see cref="evaluateAsync"/> denies with ScopeMismatch.
-    /// Return AnyValue only for a key that every resource has, or add that check to the query.
+    /// returns for it, narrowed to <c>partialScope</c>'s values. A key whose marker enumerates to
+    /// AnyValue and that partialScope lacks stays in the clause as AnyValue: the resource must have
+    /// some value for it, because evaluateAsync denies a resource that lacks a key of the grant's
+    /// scope. Clauses with an empty value set are dropped as unsatisfiable (yielding Nothing when
+    /// none remain), and an empty clause makes the result Everything. Every Values set in a
+    /// Restricted result is non-empty. An exception from the resolver is thrown at once, because the
+    /// result would otherwise leave out a grant.
     ///
     /// Throws <see cref="System.NotSupportedException"/> when a considered grant carries an ABAC
     /// condition, or when its scope holds a marker and the engine has no resolver, the resolver
@@ -512,8 +587,8 @@ module Engine =
                             )
                         )
 
-                    // AnyValue keys are left out, so a clause left empty means its grant admits
-                    // every resource and the result is Everything.
+                    // The clause holds every key of the grant's scope, so an empty clause means the
+                    // grant admits every resource and the result is Everything.
                     let mutable clause = Map.empty
 
                     for KeyValue(key, grantValue) in grant.Scope do
@@ -529,7 +604,7 @@ module Engine =
                             | Some values when isNull (box values) ->
                                 invalidOp
                                     $"IScopeValueEnumerator returned a null value set for marker '{marker.Value}' under key '{key}'. Return None for a marker it cannot enumerate."
-                            | Some AnyValue -> ()
+                            | Some AnyValue -> clause <- clause.Add(key, AnyValue)
                             | Some(Values s as values) ->
                                 if s |> Set.exists isNull then
                                     invalidOp

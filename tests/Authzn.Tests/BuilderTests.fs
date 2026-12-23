@@ -250,7 +250,7 @@ let ``AuthorizationHost runtime Revoke works`` () =
             |> AuthorizationConfig.assign "user-1" "reader"
             |> AuthorizationHost.build
 
-        host.Revoke(PrincipalId "user-1", RoleId "reader")
+        Assert.True(host.Revoke(PrincipalId "user-1", RoleId "reader"))
 
         let request =
             AuthorizationRequest.create (PrincipalId "user-1") (PermissionId.create "docs" "read")
@@ -327,10 +327,35 @@ let ``InMemoryAssignmentStore.Revoke compacts redundant revoked tombstones`` () 
     let principal = PrincipalId "jit-user"
     let role = RoleId "temp"
 
-    for _ in 1..50 do
-        store.Add(Assignment.create principal role)
-        store.Revoke(principal, role)
+    for i in 1..50 do
+        // Each has its own window, as just-in-time access gives it.
+        store.Add { Assignment.create principal role with NotAfter = Some(System.DateTimeOffset.UnixEpoch.AddHours i) }
+        store.Revoke(principal, role) |> ignore
 
     let stored = (store :> IAssignmentStore).GetAssignmentsForPrincipalAsync(principal, CancellationToken.None).Result
     Assert.Single(stored) |> ignore
     Assert.True(stored.Head.Revoked)
+
+[<Fact>]
+let ``InMemoryAssignmentStore.Revoke leaves the revoked assignments of other roles`` () =
+    let store = InMemoryAssignmentStore()
+    let principal = PrincipalId "jit-user"
+
+    for role in [ "a"; "b"; "c" ] do
+        store.Add(Assignment.create principal (RoleId role))
+        Assert.True(store.Revoke(principal, RoleId role))
+
+    let stored = (store :> IAssignmentStore).GetAssignmentsForPrincipalAsync(principal, CancellationToken.None).Result
+    Assert.Equal<string list>([ "a"; "b"; "c" ], stored |> List.map (fun a -> a.Role.Value))
+    Assert.All(stored, fun a -> Assert.True a.Revoked)
+
+[<Fact>]
+let ``AuthorizationHost.Revoke returns false when the principal has no such assignment`` () =
+    let host =
+        AuthorizationConfig.defaultConfig
+        |> AuthorizationConfig.assign "alice" "reader"
+        |> AuthorizationHost.build
+
+    Assert.False(host.Revoke(PrincipalId "Alice", RoleId "reader"))
+    Assert.False(host.Revoke(PrincipalId "alice", RoleId "Reader"))
+    Assert.True(host.Revoke(PrincipalId "alice", RoleId "reader"))

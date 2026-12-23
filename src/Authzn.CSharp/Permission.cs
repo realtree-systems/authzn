@@ -12,9 +12,10 @@ namespace RealTree.Authzn.CSharp;
 /// belong to a <see cref="PermissionPattern"/>, which describes what a grant covers.
 /// </summary>
 /// <remarks>
-/// Each colon-separated part is non-empty and holds no whitespace and no <c>*</c>, and the action holds no
-/// colon, so <see cref="Parse"/> reads <see cref="ToString"/> back to the same permission. Names are compared
-/// as exact, case-sensitive text.
+/// Each colon-separated part is non-empty and holds no whitespace, no <c>*</c>, and no invisible,
+/// text-direction or control character, and the action holds no colon, so <see cref="Parse"/> reads
+/// <see cref="ToString"/> back to the same permission. Names are compared as exact, case-sensitive
+/// text.
 /// </remarks>
 public sealed record Permission
 {

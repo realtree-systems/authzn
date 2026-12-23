@@ -148,4 +148,26 @@ public class GrantPolicyTests
             proposed is "system:restart" or "*:restart" or "*",
             PermissionPattern.Parse(proposed).Overlaps(PermissionPattern.Parse("system:*")));
     }
+
+    [Fact]
+    public async Task Policies_registered_as_GrantPolicy_run_after_the_others_and_only_once()
+    {
+        var calls = new List<string>();
+        var both = new FixedPolicy("both", new GrantPolicyDecision.Allow(), calls, []);
+        var reject = new FixedPolicy("direct", new GrantPolicyDecision.Reject("nope", "DENY"), calls, []);
+
+        var chain = new ServiceCollection()
+            .AddSingleton<GrantPolicy>(both)
+            .AddSingleton<GrantPolicy>(reject)
+            .AddSingleton<global::RealTree.Authzn.IGrantPolicy>(both)
+            .AddAuthzn(_ => { })
+            .BuildServiceProvider()
+            .GetRequiredService<GrantPolicyChain>();
+
+        var role = Role.Define("ops", "Ops", r => r.GrantEverywhere("docs:read"));
+        var decision = await chain.EvaluateAsync(new GrantPolicyContext("u", role.Id, role.Grants[0]));
+
+        Assert.Equal(new GrantPolicyDecision.Reject("nope", "DENY"), decision);
+        Assert.Equal(["both", "direct"], calls);
+    }
 }

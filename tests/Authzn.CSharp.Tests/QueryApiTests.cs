@@ -262,4 +262,23 @@ public class QueryApiTests
                 _ => null,
             });
     }
+
+    [Fact]
+    public async Task Null_scope_or_attributes_where_a_value_is_expected_throw()
+    {
+        var auth = new AuthorizationBuilder()
+            .AddRole("reader", "Reader", r => r.GrantIf("docs:read", attrs => !attrs.ContainsKey("suspended")))
+            .Assign("alice", "reader")
+            .Build();
+
+        var request = new AuthorizationRequest("alice", Permission.Parse("docs:read"));
+        Assert.Throws<ArgumentNullException>(() => request.WithScope(null!));
+        Assert.Throws<ArgumentNullException>(() => request.WithAttributes(null!));
+
+        var scope = new Dictionary<string, string>();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            auth.FilterAsync("alice", "docs:read", new[] { 1 }, _ => scope, _ => null!));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            auth.FilterAsync("alice", "docs:read", new[] { 1 }, _ => null!));
+    }
 }

@@ -65,6 +65,14 @@ covers `project:read`, not `project:task:read`, whereas `*:read` has `*` for the
 and so covers `read` on every resource, including hierarchical ones such as `project:task:read`. Names
 are compared as exact, case-sensitive text.
 
+Permission names, marker names, principal ids and role ids can be in any language, but cannot hold invisible,
+text-direction or control characters (such as a zero-width space or a right-to-left override), because
+two names that differ only in those look the same. The same rule applies to the scope keys and literal
+values of a grant, which `RoleBuilder.build` and `Role.validate` check. It also excludes the joiners
+and variation selectors used in some Persian, Indic and Japanese words and in some emoji. A role's display
+name is not checked. Neither are a request's scope values: one that holds such a character matches no literal
+of a validated role.
+
 Reading permissions right-to-left provides natural semantics:
 - `project:task:read` - "For project, when dealing with task, may read"
 - `api:v1:user:update` - "For api, in v1, when dealing with user, may update"
@@ -451,8 +459,8 @@ let host =
     |> AuthorizationConfig.assign "user:25" "role:editor"
     |> AuthorizationHost.build
 
-// Later, revoke access
-host.Revoke(PrincipalId "user:25", RoleId "role:editor")
+// Later, revoke access. false means the principal had no such assignment, so nothing was revoked.
+let revoked = host.Revoke(PrincipalId "user:25", RoleId "role:editor")
 ```
 
 ## Querying Visible Resources
@@ -519,7 +527,9 @@ match constraint' with
 
 Each clause is narrowed to `partialScope`'s values, and any clause with an empty value set is dropped as unsatisfiable (returning `Nothing` when none remain), so every `Values` set in `Restricted` is guaranteed non-empty. A grant with an ABAC condition cannot be pushed into a query predicate soundly, so `visibleScopeAsync` raises `NotSupportedException` when a contributing grant carries a condition; use `filterAsync` for such collections.
 
-An `AnyValue` marker is left out of its clause unless `partialScope` constrains its key, so the predicate also matches a resource with no value for that key, which `evaluateAsync` denies with `ScopeMismatch`. Return `AnyValue` only for a key that every resource has, or add a not-null check to your query.
+A clause can also hold `AnyValue` for a key, when the grant's marker admits every value and `partialScope` does not constrain the key. It means the resource must have some value for the key, so translate it to `key IS NOT NULL`: `evaluateAsync` denies a resource that lacks a key of the grant's scope.
+
+If the scope resolver throws, `visibleScopeAsync` and `grantsAmongAsync` throw at once, because their results would otherwise leave out a grant. `evaluateAsync`, `allowedAmongAsync`, `filterAsync` and `mayAnyAsync` try the other grants first, and rethrow only when no other grant gives the answer.
 
 `visibleScopeAsync` turns each contributing grant into a clause by **enumerating** its scope markers — `hierarchy` becomes the principal's subtree ids, `principal` becomes the principal's own value — so the resolver must produce those sets, not merely test one value. Implement `IScopeValueEnumerator` alongside `IScopeValueResolver`:
 
@@ -625,21 +635,23 @@ Per-grant revocation lets a consumer turn off one permission inside a role witho
 
 ```fsharp
 let key = GrantKey.forGrant grant
-do! grantStore.RevokeGrantAsync(role.Id, key, PrincipalId "user:alice", DateTimeOffset.UtcNow, CancellationToken.None)
+let! revoked = grantStore.RevokeGrantAsync(role.Id, key, PrincipalId "user:alice", DateTimeOffset.UtcNow, CancellationToken.None)
 // Later:
-do! grantStore.ReinstateGrantAsync(role.Id, key, CancellationToken.None)
+let! reinstated = grantStore.ReinstateGrantAsync(role.Id, key, CancellationToken.None)
 ```
+
+Both return `false` when nothing matched, which means nothing was revoked or reinstated, so check the result. `GrantKey.create` reads a stored key back; it accepts upper-case hex and throws `ArgumentException` for text that is not 64 hex digits.
 
 With the in-memory role store, `AuthorizationHost` does the same without a grant store, recording the engine's current time as `RevokedAt`:
 
 ```fsharp
-host.RevokeGrant(role.Id, key, PrincipalId "user:alice")
-host.ReinstateGrant(role.Id, key)
+let revoked = host.RevokeGrant(role.Id, key, PrincipalId "user:alice")
+let reinstated = host.ReinstateGrant(role.Id, key)
 ```
 
 `RevokeGrant` and `ReinstateGrant` throw `InvalidOperationException` when the host uses a custom `IRoleStore`.
 
-`InMemoryGrantStore` wraps an `InMemoryRoleStore`: `RevokeGrantAsync` and `ReinstateGrantAsync` replace the role in that store with a copy whose matching grant has `RevokedAt` and `RevokedBy` set or cleared, under the store's write lock, so they are safe to call while requests are evaluated. Revoking a grant that is already revoked keeps the first `RevokedAt` and `RevokedBy`, and revoking an unknown role or key changes nothing. Reinstating clears the revocation even when the current version of the role does not hold the grant. The engine reads revocation only from the grants its `IRoleStore` returns, so a custom `IGrantStore` must write the metadata into the role definitions your `IRoleStore` reads.
+`InMemoryGrantStore` wraps an `InMemoryRoleStore`: `RevokeGrantAsync` and `ReinstateGrantAsync` replace the role in that store with a copy whose matching grant has `RevokedAt` and `RevokedBy` set or cleared, under the store's write lock, so they are safe to call while requests are evaluated. Revoking a grant that is already revoked keeps the first `RevokedAt` and `RevokedBy`, and revoking an unknown role or key changes nothing and returns `false`. Reinstating clears the revocation even when the current version of the role does not hold the grant. The engine reads revocation only from the grants its `IRoleStore` returns, so a custom `IGrantStore` must write the metadata into the role definitions your `IRoleStore` reads.
 
 ### Write-Time Policy
 
@@ -671,7 +683,7 @@ type NoWildcardPolicy() =
 services.AddGrantPolicy<NoWildcardPolicy>() |> ignore
 ```
 
-Register policies with `services.AddGrantPolicy<MyPolicy>()` (each as a singleton). `AddAuthzn` registers `IGrantPolicyChain`, which calls the policies in registration order and returns the first decision that is not `GrantPolicyDecision.Allow`, or `Allow` when every policy allows or none is registered. The `Tier` label on `RequireConsent` is consumer-defined - e.g. an app marketplace returns `"elevated"` for permissions outside its sandbox and drives a per-grant consent prompt off that label. A caller with no consent step should treat `RequireConsent` as `Reject`.
+Register policies with `services.AddGrantPolicy<MyPolicy>()` (each as a singleton; it must not be scoped, because the chain is a singleton). `AddAuthzn` registers `IGrantPolicyChain`, which calls the policies in registration order and returns the first decision that is not `GrantPolicyDecision.Allow`, or `Allow` when every policy allows or none is registered. The `Tier` label on `RequireConsent` is consumer-defined - e.g. an app marketplace returns `"elevated"` for permissions outside its sandbox and drives a per-grant consent prompt off that label. A caller with no consent step should treat `RequireConsent` as `Reject`.
 
 The context carries the principal performing the write, the target role, the proposed grant, and a free-form `Properties: Map<string,string>` for caller-defined values (app installation id, tenant slug, calling endpoint, etc.). Policies may inspect `Properties` to scope their rules.
 
@@ -714,7 +726,7 @@ services.AddAuthzn(fun config ->
     |> AuthorizationConfig.assign "user:1" "role:admin") |> ignore
 ```
 
-`AddAuthzn` runs `configure` immediately, builds an `AuthorizationHost` over in-memory stores, and registers the host, its `AuthorizationEngine` and `IGrantPolicyChain` as singletons.
+`AddAuthzn` runs `configure` immediately, builds an `AuthorizationHost` over in-memory stores, and registers the host, its `AuthorizationEngine` and `IGrantPolicyChain` as singletons. Call it once per service collection: a second call throws `InvalidOperationException`, because it would replace the roles and assignments of the first. A test that replaces the configuration removes the `AuthorizationHost` registration first (`services.RemoveAll<AuthorizationHost>() |> ignore`, with `open Microsoft.Extensions.DependencyInjection.Extensions`).
 
 ### Usage in Services
 
@@ -741,7 +753,7 @@ type InvoiceService(engine: AuthorizationEngine) =
 
 The library provides `IRoleStore` and `IAssignmentStore` interfaces for custom persistence implementations, `IGrantStore` for revoking single grants in your role store, and `IScopeValueResolver` (with the optional `IScopeValueEnumerator` for `visibleScopeAsync`) for dynamic scope resolution.
 
-The engine calls the stores from every request it evaluates, which may run on several threads at once, so an implementation must be safe for concurrent calls. `GetAssignmentsForPrincipalAsync` may return inactive assignments, which the engine filters out; their order decides which role an `Allowed` decision names when several allow. A role store should call `Role.validate` on each role it loads: it throws `ArgumentException` when two grants share a permission pattern and scope, and so a `GrantKey`. Each store and resolver method receives the `CancellationToken` the caller passed to the `Engine` function; pass it on to database and HTTP calls.
+The engine calls the stores from every request it evaluates, which may run on several threads at once, so an implementation must be safe for concurrent calls. `GetAssignmentsForPrincipalAsync` may return inactive assignments, which the engine filters out; their order decides which role an `Allowed` decision names when several allow. A role store should call `Role.validate` on each role it loads: it throws `ArgumentException` when two grants share a permission pattern and scope, and so a `GrantKey`, or when a scope key or literal holds an invisible, text-direction or control character. The exception stops the whole role from loading, even when the grant it names is revoked, so remove such rows from your storage. Build the grants with `RoleBuilder` rather than as `PermissionGrant` records: `RoleBuilder.grant` and `grantWith` reject a grant whose scope was lost while loading, whereas a record with an empty scope and no condition applies to every request, and `Role.validate` accepts it because it cannot tell it from a deliberate one. Each store and resolver method receives the `CancellationToken` the caller passed to the `Engine` function; pass it on to database and HTTP calls.
 
 ### Interface Definitions
 
@@ -756,8 +768,9 @@ type IAssignmentStore =
 type IGrantStore =
     abstract RevokeGrantAsync:
         roleId: RoleId * grantKey: GrantKey * revokedBy: PrincipalId * at: DateTimeOffset * cancellationToken: CancellationToken
-            -> Task
-    abstract ReinstateGrantAsync: roleId: RoleId * grantKey: GrantKey * cancellationToken: CancellationToken -> Task
+            -> Task<bool>
+    abstract ReinstateGrantAsync: roleId: RoleId * grantKey: GrantKey * cancellationToken: CancellationToken -> Task<bool>
+    // false = no grant matched, so nothing changed
 
 type IScopeValueResolver =
     abstract AdmitsAsync:
@@ -853,8 +866,11 @@ let roleStore = DbRoleStore(contextFactory) :> IRoleStore
 let assignmentStore = DbAssignmentStore(contextFactory) :> IAssignmentStore
 
 services.AddAuthzn(roleStore, assignmentStore) |> ignore
+```
 
-// With a scope resolver:
+With a scope resolver, pass it in the same call instead:
+
+```fsharp
 services.AddAuthzn(roleStore, assignmentStore, myScopeResolver) |> ignore
 ```
 
@@ -899,10 +915,10 @@ host.AddRole(newRole)
 host.AddAssignment(Assignment.create (PrincipalId "user:new") (RoleId "role:analyst"))
 
 // Revoke assignment at runtime
-host.Revoke(PrincipalId "user:old", RoleId "role:analyst")
+let revoked = host.Revoke(PrincipalId "user:old", RoleId "role:analyst")
 ```
 
-`AddRole` replaces any role with the same id (a revoked grant, whether revoked with `RevokeGrant` or by its metadata, stays revoked in every later version of the role that holds a grant with the same `GrantKey`, even after a version without it, until `ReinstateGrant` clears the revocation) and throws `ArgumentException` for a role with two grants of the same permission pattern and scope; `AddAssignment` appends after the principal's existing assignments; `Revoke` marks every assignment of the role to the principal revoked. `AddRole` works only with `InMemoryRoleStore`, and `AddAssignment` and `Revoke` only with `InMemoryAssignmentStore`; they throw `InvalidOperationException` when custom stores are used.
+`AddRole` replaces any role with the same id (a revoked grant, whether revoked with `RevokeGrant` or by its metadata, stays revoked in every later version of the role that holds a grant with the same `GrantKey`, even after a version without it, until `ReinstateGrant` clears the revocation) and throws `ArgumentException` for a role with two grants of the same permission pattern and scope; `AddAssignment` appends after the principal's existing assignments; `Revoke` replaces the principal's assignments of the role with one revoked assignment, and returns `false` when there is none. `AddRole` works only with `InMemoryRoleStore`, and `AddAssignment` and `Revoke` only with `InMemoryAssignmentStore`; they throw `InvalidOperationException` when custom stores are used.
 
 The in-memory stores are safe for concurrent use: these methods can run while other threads evaluate requests. Each store replaces an immutable snapshot under a lock, and each read sees one snapshot.
 
@@ -916,10 +932,11 @@ The in-memory stores are safe for concurrent use: these methods can run while ot
    - Retrieve the role definition, skipping an assignment whose role is not found
    - Check each permission grant in the role, in order:
      - Match permission (exact or wildcard)
-     - Match scope (resolve markers via `IScopeValueResolver` if configured, then check granted scope is subset of requested scope)
      - Check that the grant's metadata is active (not revoked or expired)
+     - Match scope (check that every key of the granted scope is in the requested scope, compare literals, then resolve markers via `IScopeValueResolver` if configured)
      - Evaluate the ABAC condition if present; a condition that throws counts as false
    - The first grant that passes every check allows the request, and the decision names it and its role. A grant that fails a check withholds only itself; the search continues with the next grant.
+   - If the scope resolver throws for an active grant, the search still continues. When no other grant allows, the exception is rethrown, because that grant might have allowed the request; cancellation is thrown at once.
 4. If no grant allows, return the first deny reason that applies (see [Deny Reasons](#deny-reasons))
 
 ### Permission Matching
@@ -1024,7 +1041,7 @@ Result: No match (a marker is never compared as text, not even with its own name
 
 ### ABAC Evaluation
 
-Conditions are evaluated after permission, metadata and scope matching. A condition that returns false or throws withholds only its own grant: another grant, in the same role or another, can still allow the request. When no grant allows and at least one grant failed only on its condition, the request is denied with `DenyReason.AttributeEvaluationFailed`.
+Conditions are evaluated after permission, metadata and scope matching. A condition should require every attribute it depends on. One that only tests for absence, such as `not (attrs.ContainsKey "suspended")`, passes when the caller supplied no attributes; test for the value you need instead, such as `status = "active"`. A condition that returns false or throws withholds only its own grant: another grant, in the same role or another, can still allow the request. When no grant allows and at least one grant failed only on its condition, the request is denied with `DenyReason.AttributeEvaluationFailed`.
 
 ## ISO 27001:2022 Alignment
 

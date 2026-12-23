@@ -87,12 +87,12 @@ sealed class RealTree.Authzn.CSharp.Authorizer
   method public Task<RealTree.Authzn.CSharp.AuthorizationDecision> AuthorizeAsync(RealTree.Authzn.CSharp.PrincipalRef principal, string permission, IReadOnlyDictionary<string, string>? scope = null, IReadOnlyDictionary<string, object>? attributes = null, CancellationToken cancellationToken = default)
   method public Task<RealTree.Authzn.CSharp.ScopeConstraint> VisibleScopeAsync(RealTree.Authzn.CSharp.PrincipalRef principal, string permission, IReadOnlyDictionary<string, string>? partialScope = null, CancellationToken cancellationToken = default)
   method public Task<bool> MayAnyAsync(RealTree.Authzn.CSharp.PrincipalRef principal, string permission, IReadOnlyDictionary<string, string>? partialScope = null, CancellationToken cancellationToken = default)
+  method public bool ReinstateGrant(RealTree.Authzn.CSharp.RoleRef role, RealTree.Authzn.CSharp.GrantRef grant)
+  method public bool Revoke(RealTree.Authzn.CSharp.PrincipalRef principal, RealTree.Authzn.CSharp.RoleRef role)
+  method public bool RevokeGrant(RealTree.Authzn.CSharp.RoleRef role, RealTree.Authzn.CSharp.GrantRef grant, RealTree.Authzn.CSharp.PrincipalRef revokedBy)
   method public void AddAssignment(RealTree.Authzn.CSharp.Assignment assignment)
   method public void AddRole(RealTree.Authzn.CSharp.Role role)
   method public void AddRole(string id, string name, Action<RealTree.Authzn.CSharp.RoleBuilder> configure)
-  method public void ReinstateGrant(RealTree.Authzn.CSharp.RoleRef role, RealTree.Authzn.CSharp.GrantRef grant)
-  method public void Revoke(RealTree.Authzn.CSharp.PrincipalRef principal, RealTree.Authzn.CSharp.RoleRef role)
-  method public void RevokeGrant(RealTree.Authzn.CSharp.RoleRef role, RealTree.Authzn.CSharp.GrantRef grant, RealTree.Authzn.CSharp.PrincipalRef revokedBy)
 
 sealed class RealTree.Authzn.CSharp.DelegateScopeResolver : RealTree.Authzn.CSharp.ScopeValueResolver, RealTree.Authzn.IScopeValueEnumerator, RealTree.Authzn.IScopeValueResolver
   ctor public(Func<RealTree.Authzn.CSharp.PrincipalRef, string, string, string, bool> admits)

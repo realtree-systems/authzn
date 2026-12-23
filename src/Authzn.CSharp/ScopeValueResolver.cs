@@ -21,7 +21,9 @@ public abstract class ScopeValueResolver : Fs.IScopeValueResolver, Fs.IScopeValu
     /// Returns <see langword="true"/> when the marker named <paramref name="marker"/> (e.g.
     /// <see cref="ScopeMarkers.Principal"/>), resolved for <paramref name="principal"/> under
     /// <paramref name="scopeKey"/>, admits <paramref name="requestValue"/>. Return
-    /// <see langword="false"/> for a marker this resolver does not recognise.
+    /// <see langword="false"/> for a marker this resolver does not recognise. Throw when the answer
+    /// cannot be determined, such as when a directory is unreachable: the caller then sees the
+    /// failure unless another grant allows the request.
     /// <paramref name="cancellationToken"/> is the token the caller passed to the
     /// <see cref="Authorizer"/> method.
     /// </summary>

@@ -111,7 +111,7 @@ public class ContainerStoreAndGrantRevocationTests
             .UseRoleStore(new DirectoryRoleStore(new Directory()))
             .Build();
 
-        var key = new GrantRef("deadbeef");
+        var key = new GrantRef(new string('0', 64));
 
         Assert.Throws<InvalidOperationException>(() => auth.RevokeGrant("reader", key, "admin"));
         Assert.Throws<InvalidOperationException>(() => auth.ReinstateGrant("reader", key));
@@ -148,5 +148,21 @@ public class ContainerStoreAndGrantRevocationTests
                 .Revoke("alice", "reader")
                 .UseAssignmentStore(new DirectoryAssignmentStore(dir))
                 .Build());
+    }
+
+    [Fact]
+    public void Revoking_reports_whether_anything_matched()
+    {
+        var ops = Role.Define("ops", "Ops", r => r.GrantEverywhere("docs:read"));
+        var auth = new AuthorizationBuilder().AddRole(ops).Assign("alice", "ops").Build();
+        var key = ops.Grants[0].Key;
+
+        Assert.False(auth.RevokeGrant("Ops", key, "admin"));
+        Assert.False(auth.ReinstateGrant("ops", new GrantRef(new string('0', 64))));
+        Assert.True(auth.RevokeGrant("ops", key, "admin"));
+        Assert.True(auth.ReinstateGrant("ops", key));
+
+        Assert.False(auth.Revoke("Alice", "ops"));
+        Assert.True(auth.Revoke("alice", "ops"));
     }
 }

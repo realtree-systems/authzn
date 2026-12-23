@@ -362,3 +362,57 @@ let ``filterAsync does not invoke attributesOf when matching grant has no condit
         Assert.Equal<string list>([ "o1"; "o2" ], visible)
         Assert.Equal(0, attrCalls)
     }
+
+[<Fact>]
+let ``visibleScopeAsync keeps an AnyValue key, so the resource must have a value for it`` () =
+    task {
+        let anyOrg =
+            { new IScopeValueResolver with
+                member _.AdmitsAsync(_, _, _, _, _) = ValueTask<bool> true
+              interface IScopeValueEnumerator with
+                  member _.EnumerateScopeAsync(_, _, _, _) = ValueTask<_>(Some AnyValue) }
+
+        let role =
+            RoleBuilder.create "r" "R"
+            |> RoleBuilder.grant "reports:read" (Some(Map.ofList [ "org", ScopeValue.hierarchy ])) None
+            |> RoleBuilder.build
+
+        let engine = buildEngineWithResolver [ role ] [ Assignment.create testPrincipal role.Id ] anyOrg
+        let read = PermissionId.create "reports" "read"
+        let visible = Engine.visibleScopeAsync engine CancellationToken.None testPrincipal read
+
+        let! openConstraint = visible Map.empty
+        Assert.Equal(Restricted [ Map.ofList [ "org", AnyValue ] ], openConstraint)
+
+        let! narrowed = visible (Map.ofList [ "org", "o1" ])
+        Assert.Equal(Restricted [ Map.ofList [ "org", Values(Set.singleton "o1") ] ], narrowed)
+
+        // The rule the constraint has to match: evaluateAsync denies a resource with no org.
+        let! withoutOrg =
+            AuthorizationRequest.create testPrincipal read |> Engine.evaluateAsync engine CancellationToken.None
+
+        Assert.Equal(Denied DenyReason.ScopeMismatch, withoutOrg)
+    }
+
+[<Fact>]
+let ``a resource whose scope value holds a hidden character does not match, and does not fail the list`` () =
+    task {
+        let role =
+            RoleBuilder.create "r" "R"
+            |> RoleBuilder.grant "reports:read" (Some(Map.ofList [ "tenant", ScopeValue.Literal "acme" ])) None
+            |> RoleBuilder.build
+
+        let engine = buildEngine [ role ] [ Assignment.create testPrincipal role.Id ]
+
+        let! kept =
+            Engine.filterAsync
+                engine
+                CancellationToken.None
+                testPrincipal
+                (PermissionId.create "reports" "read")
+                [ "acme"; "ac\u200Bme"; "\u202Eacme" ]
+                (fun tenant -> Map.ofList [ "tenant", tenant ])
+                noAttrs
+
+        Assert.Equal<string list>([ "acme" ], kept)
+    }

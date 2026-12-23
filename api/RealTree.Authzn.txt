@@ -90,11 +90,11 @@ static class RealTree.Authzn.AuthorizationEngineModule
 
 class RealTree.Authzn.AuthorizationHost
   property public RealTree.Authzn.AuthorizationEngine Engine { get; }
+  method public bool ReinstateGrant(RealTree.Authzn.RoleId role, RealTree.Authzn.GrantKey grantKey)
+  method public bool Revoke(RealTree.Authzn.PrincipalId principal, RealTree.Authzn.RoleId role)
+  method public bool RevokeGrant(RealTree.Authzn.RoleId role, RealTree.Authzn.GrantKey grantKey, RealTree.Authzn.PrincipalId revokedBy)
   method public void AddAssignment(RealTree.Authzn.Assignment assignment)
   method public void AddRole(RealTree.Authzn.Role role)
-  method public void ReinstateGrant(RealTree.Authzn.RoleId role, RealTree.Authzn.GrantKey grantKey)
-  method public void Revoke(RealTree.Authzn.PrincipalId principal, RealTree.Authzn.RoleId role)
-  method public void RevokeGrant(RealTree.Authzn.RoleId role, RealTree.Authzn.GrantKey grantKey, RealTree.Authzn.PrincipalId revokedBy)
 
 static class RealTree.Authzn.AuthorizationHostModule
   method public static RealTree.Authzn.AuthorizationHost build(RealTree.Authzn.AuthorizationConfig config)
@@ -263,8 +263,8 @@ interface RealTree.Authzn.IGrantPolicyChain
   method public Task<RealTree.Authzn.GrantPolicyDecision> EvaluateAsync(RealTree.Authzn.GrantPolicyContext context, CancellationToken cancellationToken)
 
 interface RealTree.Authzn.IGrantStore
-  method public Task ReinstateGrantAsync(RealTree.Authzn.RoleId roleId, RealTree.Authzn.GrantKey grantKey, CancellationToken cancellationToken)
-  method public Task RevokeGrantAsync(RealTree.Authzn.RoleId roleId, RealTree.Authzn.GrantKey grantKey, RealTree.Authzn.PrincipalId revokedBy, DateTimeOffset at, CancellationToken cancellationToken)
+  method public Task<bool> ReinstateGrantAsync(RealTree.Authzn.RoleId roleId, RealTree.Authzn.GrantKey grantKey, CancellationToken cancellationToken)
+  method public Task<bool> RevokeGrantAsync(RealTree.Authzn.RoleId roleId, RealTree.Authzn.GrantKey grantKey, RealTree.Authzn.PrincipalId revokedBy, DateTimeOffset at, CancellationToken cancellationToken)
 
 interface RealTree.Authzn.IRoleStore
   method public Task<Microsoft.FSharp.Core.FSharpOption<RealTree.Authzn.Role>> GetRoleAsync(RealTree.Authzn.RoleId id, CancellationToken cancellationToken)
@@ -277,8 +277,8 @@ interface RealTree.Authzn.IScopeValueResolver
 
 class RealTree.Authzn.InMemoryAssignmentStore : RealTree.Authzn.IAssignmentStore
   ctor public()
+  method public bool Revoke(RealTree.Authzn.PrincipalId principal, RealTree.Authzn.RoleId role)
   method public void Add(RealTree.Authzn.Assignment assignment)
-  method public void Revoke(RealTree.Authzn.PrincipalId principal, RealTree.Authzn.RoleId role)
 
 class RealTree.Authzn.InMemoryGrantStore : RealTree.Authzn.IGrantStore
   ctor public(RealTree.Authzn.InMemoryRoleStore roleStore)

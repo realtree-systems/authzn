@@ -308,3 +308,49 @@ let ``PermissionPattern.matchesResourcePrefix catches wildcards and hierarchical
     Assert.False(matches "system" "documents:read")
     Assert.Throws<ArgumentException>(fun () -> matches "system:*" "system:read" |> ignore) |> ignore
     Assert.Throws<ArgumentException>(fun () -> matches "" "system:read" |> ignore) |> ignore
+
+/// One name per kind of hidden character: a control character (NUL, tab, delete, next line), a
+/// zero-width or other invisible one, a text-direction one, and one outside the BMP.
+let private hiddenCharacters =
+    [ 0x0000; 0x0009; 0x000A; 0x007F; 0x0085; 0x00AD; 0x034F; 0x061C; 0x115F; 0x17B4; 0x180B; 0x180E
+      0x200B; 0x200C; 0x200D; 0x200E; 0x200F; 0x2028; 0x2029; 0x202A; 0x202E; 0x2060; 0x2066; 0x2069
+      0x2800; 0x3164; 0xFE0F; 0xFEFF; 0xFFA0; 0xE0001; 0xE0041; 0xE0100 ]
+    |> List.map Char.ConvertFromUtf32
+
+let private grantScoped key value (_: string) =
+    RoleBuilder.create "r" "R"
+    |> RoleBuilder.grant "docs:read" (Some(Map.ofList [ key, ScopeValue.Literal value ])) None
+    |> RoleBuilder.build
+    |> ignore
+
+[<Fact>]
+let ``names, ids and grant scopes reject invisible, text-direction and control characters`` () =
+    for hidden in hiddenCharacters do
+        for text in [ hidden + "ab"; "a" + hidden + "b"; "ab" + hidden ] do
+            let rejects (create: string -> unit) =
+                let error = Assert.Throws<ArgumentException>(fun () -> create text)
+                Assert.Contains($"U+{Char.ConvertToUtf32(hidden, 0):X4}", error.Message)
+                Assert.DoesNotContain(hidden, error.Message, StringComparison.Ordinal)
+
+            rejects (PrincipalId.create >> ignore)
+            rejects (RoleId.create >> ignore)
+            rejects (ResourceName.create >> ignore)
+            rejects (ActionName.create >> ignore)
+            rejects (MarkerName.create >> ignore)
+            rejects (fun t -> PermissionId.parse (t + ":read") |> ignore)
+            rejects (fun t -> PermissionPattern.parse (t + ":*") |> ignore)
+            rejects (fun t -> grantScoped "tenant" t t)
+            // The union cases skip create, so the stores check the ids as well.
+            rejects (fun t -> Assignment.create (PrincipalId t) (RoleId "r") |> ignore)
+            rejects (fun t -> InMemoryRoleStore().Add { Id = RoleId t; Name = "R"; Grants = [] })
+            Assert.Equal(None, PermissionId.tryParse (text + ":read"))
+            Assert.Throws<ArgumentException>(fun () -> grantScoped text "acme" text) |> ignore
+
+[<Fact>]
+let ``names, ids and grant scopes accept visible text in any language`` () =
+    for text in [ "\u00E7a"; "Jos\u00E9"; "c\u0327a"; "\u6771\u4EAC"; "\u0645\u062D\u0645\u062F"; "\u05D3\u05D5\u05D3"; "\u0928\u092E\u0938\u094D\u0924\u0947"; "\U0001F600" ] do
+        Assert.Equal(text, (PrincipalId.create text).Value)
+        Assert.Equal(text, (RoleId.create text).Value)
+        Assert.Equal(text, (MarkerName.create text).Value)
+        Assert.Equal(text + ":" + text, string (PermissionId.create text text))
+        grantScoped text text text
