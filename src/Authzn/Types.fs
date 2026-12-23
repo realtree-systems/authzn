@@ -15,11 +15,62 @@ module internal Names =
     [<Literal>]
     let MarkerPrefix = "@"
 
+    /// True for a character that does not show in text or that changes how the text around it is
+    /// displayed: control and format characters (which include the zero-width and text-direction
+    /// characters), line and paragraph separators, the other characters that Unicode lists as
+    /// Default_Ignorable_Code_Point, and the blank braille pattern. Spaces are not included. Two names that differ only in these look
+    /// the same but compare as different.
+    let private isHidden (codePoint: int) =
+        match Globalization.CharUnicodeInfo.GetUnicodeCategory codePoint with
+        | Globalization.UnicodeCategory.Control
+        | Globalization.UnicodeCategory.Format
+        | Globalization.UnicodeCategory.LineSeparator
+        | Globalization.UnicodeCategory.ParagraphSeparator -> true
+        | _ ->
+            let within first last = codePoint >= first && codePoint <= last
+
+            codePoint = 0x034F // combining grapheme joiner
+            || within 0x115F 0x1160 // Hangul fillers
+            || codePoint = 0x3164
+            || codePoint = 0xFFA0
+            || within 0x17B4 0x17B5 // Khmer inherent vowels
+            || within 0x180B 0x180F // Mongolian variation selectors
+            || codePoint = 0x2065 // unassigned, default-ignorable
+            || within 0xFFF0 0xFFF8
+            || codePoint = 0x2800 // blank braille pattern
+            || within 0xFE00 0xFE0F // variation selectors
+            || within 0xE0000 0xE0FFF // tags and further variation selectors
+
+    /// Throws ArgumentException when the text holds a hidden character. The message names the
+    /// character by code point and leaves the text out, because the text would look valid.
+    let checkVisible (kind: string) (paramName: string) (value: string) =
+        let mutable index = 0
+
+        while index < value.Length do
+            let c = value[index]
+
+            // Printable ASCII needs no lookup. Every evaluation checks its principal id here.
+            if c >= ' ' && c <= '~' then
+                index <- index + 1
+            else
+                let isPair = Char.IsSurrogatePair(value, index)
+                let codePoint = if isPair then Char.ConvertToUtf32(value, index) else int c
+
+                if isHidden codePoint then
+                    invalidArg
+                        paramName
+                        $"Not a valid {kind}: it holds U+{codePoint:X4}, which is an invisible, text-direction or control character."
+
+                index <- index + (if isPair then 2 else 1)
+
     let check (kind: string) (valid: string -> bool) (value: string) =
+        if not (isNull value) then
+            checkVisible kind "value" value
+
         if isNull value || not (valid value) then
             invalidArg "value" $"Not a valid {kind}: '{value}'."
 
-    /// True when an identifier (PrincipalId, RoleId, GrantKey) is non-empty and has no leading or
+    /// True when an identifier (PrincipalId, RoleId) is non-empty and has no leading or
     /// trailing whitespace (which also rejects whitespace-only strings).
     let validIdentifier (value: string) =
         not (String.IsNullOrWhiteSpace value)
@@ -27,6 +78,9 @@ module internal Names =
         && not (Char.IsWhiteSpace value[value.Length - 1])
 
     let checkIdentifier (kind: string) (paramName: string) (value: string) =
+        if not (isNull value) then
+            checkVisible kind paramName value
+
         if isNull value || not (validIdentifier value) then
             invalidArg paramName $"Not a valid {kind}: '{value}'."
 
@@ -42,8 +96,8 @@ module internal Names =
                 invalidArg paramName $"Scope value for key '{key}' cannot be null."
 
 /// The resource of a permission: one or more ':'-separated parts, such as "documents" or
-/// "project:task". Each part is non-empty and holds no whitespace and no '*'. Compared as exact,
-/// case-sensitive text. Create with <see cref="ResourceName.create"/>.
+/// "project:task". Each part is non-empty and holds no whitespace, no '*', and no invisible,
+/// text-direction or control character. Compared as exact, case-sensitive text. Create with <see cref="ResourceName.create"/>.
 type ResourceName =
     internal
     | ResourceName of string
@@ -71,8 +125,8 @@ module ResourceName =
         with :? ArgumentException ->
             None
 
-/// The action of a permission, such as "read": one part, non-empty, with no ':', no whitespace
-/// and no '*'. Create with <see cref="ActionName.create"/>.
+/// The action of a permission, such as "read": one part, non-empty, with no ':', no whitespace,
+/// no '*', and no invisible, text-direction or control character. Create with <see cref="ActionName.create"/>.
 type ActionName =
     internal
     | ActionName of string
@@ -139,7 +193,11 @@ module PermissionId =
 
         match parts with
         | Some permission -> permission
-        | None -> invalidArg (nameof text) $"Not a permission (\"resource:action\", no wildcards): '{text}'."
+        | None ->
+            if not (isNull text) then
+                Names.checkVisible "permission" (nameof text) text
+
+            invalidArg (nameof text) $"Not a permission (\"resource:action\", no wildcards): '{text}'."
 
     /// Parses "resource:action", or None.
     let tryParse (text: string) =
@@ -277,7 +335,11 @@ module PermissionPattern =
 
             match parts with
             | Some pattern -> pattern
-            | None -> invalidArg (nameof text) $"Not a permission pattern (\"resource:action\", \"*\" for any): '{text}'."
+            | None ->
+                if not (isNull text) then
+                    Names.checkVisible "permission pattern" (nameof text) text
+
+                invalidArg (nameof text) $"Not a permission pattern (\"resource:action\", \"*\" for any): '{text}'."
 
     /// Parses a pattern, or None.
     let tryParse (text: string) =
@@ -309,7 +371,8 @@ module PrincipalId =
     let value (principal: PrincipalId) = principal.Value
 
     /// Creates a principal id from its text. Throws ArgumentException when the text is null, empty,
-    /// whitespace, or has leading or trailing whitespace.
+    /// whitespace, has leading or trailing whitespace, or holds an invisible, text-direction or
+    /// control character.
     let create (value: string) =
         Names.checkIdentifier "principal id" (nameof value) value
         PrincipalId value
@@ -339,7 +402,8 @@ module RoleId =
     let value (role: RoleId) = role.Value
 
     /// Creates a role id from its text. Throws ArgumentException when the text is null, empty,
-    /// whitespace, or has leading or trailing whitespace.
+    /// whitespace, has leading or trailing whitespace, or holds an invisible, text-direction or
+    /// control character.
     let create (value: string) =
         Names.checkIdentifier "role id" (nameof value) value
         RoleId value
@@ -376,8 +440,9 @@ type ScopeBag = Map<string, string>
 /// The attributes of a request, by name, passed to a grant's ABAC condition.
 type AttributeBag = Map<string, obj>
 
-/// The name of a scope marker, such as "principal" or "hierarchy": non-empty, with no whitespace,
-/// and not starting with "@" (the prefix of the text form). Create with <see cref="MarkerName.create"/>.
+/// The name of a scope marker, such as "principal" or "hierarchy": non-empty, with no whitespace
+/// and no invisible, text-direction or control character, and not starting with "@" (the prefix of
+/// the text form). Create with <see cref="MarkerName.create"/>.
 type MarkerName =
     internal
     | MarkerName of string
@@ -416,7 +481,8 @@ module MarkerName =
 /// scope resolver resolves for the principal at evaluation time. A marker is never compared as text.
 [<RequireQualifiedAccess>]
 type ScopeValue =
-    /// The requested value must be exactly this text.
+    /// The requested value must be exactly this text. <see cref="Role.validate"/> rejects a grant
+    /// whose literal or scope key holds an invisible, text-direction or control character.
     | Literal of string
     /// IScopeValueResolver.AdmitsAsync determines which requested values this marker admits. With
     /// no resolver it admits none.
@@ -549,7 +615,8 @@ module GrantMetadata =
             | Option.None -> true)
 
 /// One grant in a role: the permissions it covers, the scope a request must match, an optional ABAC
-/// condition, and its metadata.
+/// condition, and its metadata. Prefer RoleBuilder to creating this record directly: RoleBuilder
+/// rejects a grant that would apply everywhere because its scope is missing.
 type PermissionGrant =
     { /// The pattern of the permissions the grant covers.
       Permission: PermissionPattern
@@ -559,7 +626,9 @@ type PermissionGrant =
       /// Optional ABAC condition on the request's attributes. The grant allows a request it
       /// matches on permission, metadata and scope only when the condition returns true; a
       /// condition that throws counts as false. A failing condition withholds only this grant, so
-      /// another grant can still allow the request.
+      /// another grant can still allow the request. Require the attributes it depends on: a
+      /// condition that only tests for the absence of an attribute, such as "not suspended", passes
+      /// when the attributes were never supplied.
       Condition: (AttributeBag -> bool) option
       /// Audit and lifecycle metadata; its ExpiresAt, RevokedAt and RevokedBy decide whether the
       /// grant is active. Use <see cref="GrantMetadata.empty"/> when none is needed.
@@ -681,9 +750,9 @@ type IScopeValueResolver =
 /// The values one scope key may take: any value, or a finite set. IScopeValueEnumerator returns one
 /// for a marker, and Engine.visibleScopeAsync builds the clauses of a ScopeConstraint from them.
 type ScopeValueSet =
-    /// Any value is admitted. An IScopeValueEnumerator returns it for a marker that admits every
-    /// value. visibleScopeAsync drops such keys from their clause, so a ScopeConstraint it returns
-    /// never contains AnyValue.
+    /// Any value is admitted, but there must be one. An IScopeValueEnumerator returns it for a marker
+    /// that admits every value. In a clause of a ScopeConstraint it means the resource must have a
+    /// value for the key, as in <c>key IS NOT NULL</c>.
     | AnyValue
     /// Only the values in this set are admitted. An empty set admits none.
     | Values of Set<string>
@@ -706,12 +775,11 @@ type IScopeValueEnumerator =
 /// The result of <c>Engine.visibleScopeAsync</c>: the resources a principal may act on for a
 /// permission, in a form a caller can translate into a query filter. A resource is admitted by
 /// <see cref="ScopeConstraint.Restricted"/> when it satisfies any of its clauses, and satisfies a
-/// clause when its value for each key in the clause is in that key's ScopeValueSet. A key absent
-/// from a clause does not constrain it.
+/// clause when it has a value for each key in the clause and that value is in the key's
+/// ScopeValueSet. A key absent from a clause does not constrain it.
 type ScopeConstraint =
     /// The principal may act on every resource, because an active grant that covers the permission
-    /// and admits the partial scope has no scope, or every key of its scope resolved to
-    /// <see cref="ScopeValueSet.AnyValue"/>.
+    /// has no scope and the partial scope is empty.
     | Everything
     /// The principal may act on no resource, because no active grant that covers the permission
     /// admits the partial scope.
@@ -742,18 +810,34 @@ module GrantKey =
     /// The key as text.
     let value (key: GrantKey) = key.Value
 
-    /// Creates a GrantKey from its text, such as a key read back from storage. Throws
-    /// ArgumentException when the text is null, empty, whitespace, or has leading or trailing
-    /// whitespace.
-    let create (value: string) =
-        Names.checkIdentifier "grant key" (nameof value) value
-        GrantKey value
+    /// True for the text forGrant writes: 64 lowercase hex digits.
+    let private isCanonical (value: string) =
+        value.Length = 64
+        && value |> Seq.forall (fun c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))
 
+    /// Creates a GrantKey from its text, such as a key read back from storage: the 64 hex digits
+    /// that <see cref="forGrant"/> produces. Upper-case digits are converted to lowercase, so the
+    /// key still names its grant. Throws ArgumentException for any other text.
+    let create (value: string) =
+        let canonical = if isNull value then "" else value.ToLowerInvariant()
+
+        if not (isCanonical canonical) then
+            invalidArg (nameof value) $"Not a valid grant key (64 hex digits): '{value}'."
+
+        GrantKey canonical
+
+    /// Throws ArgumentException for a key that no grant can have, such as one made with the GrantKey
+    /// case from upper-case text, because revoking it would silently do nothing.
     let internal validate (paramName: string) (key: GrantKey) =
         if isNull (box key) then
             nullArg paramName
 
-        Names.checkIdentifier "grant key" paramName key.Value
+        if isNull key.Value || not (isCanonical key.Value) then
+            invalidArg paramName $"Not a valid grant key (64 lowercase hex digits): '{key.Value}'."
+
+    /// UTF-8 that throws for text with an unpaired surrogate instead of replacing it, which would
+    /// give different scopes the same key.
+    let private strictUtf8 = System.Text.UTF8Encoding(false, true)
 
     /// The version tag that starts every encoding. Any change to the encoding must also change this
     /// tag, which changes every key.
@@ -765,7 +849,7 @@ module GrantKey =
     /// alike. Each piece of text is written as ';', its length in UTF-16 code units, ':' and the
     /// text, so no character in a name or a scope value can be read as a separator; each segment
     /// and scope value also carries a tag for its case. Throws ArgumentException when a scope key
-    /// or literal value is null.
+    /// or literal value is null, or when any text is not well-formed UTF-16.
     let forGrant (grant: PermissionGrant) : GrantKey =
         let encoding = System.Text.StringBuilder(EncodingVersion)
 
@@ -799,8 +883,13 @@ module GrantKey =
                 tag 'M'
                 text marker.Value
 
-        let bytes =
-            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(encoding.ToString()))
+        let encoded =
+            try
+                strictUtf8.GetBytes(encoding.ToString())
+            with :? System.Text.EncoderFallbackException ->
+                invalidArg (nameof grant) $"The grant of '{grant.Permission}' has a name, scope key or scope value that is not well-formed UTF-16 (it has an unpaired surrogate)."
+
+        let bytes = System.Security.Cryptography.SHA256.HashData encoded
 
         bytes |> Array.map (fun b -> b.ToString("x2")) |> String.concat "" |> GrantKey
 
@@ -812,9 +901,16 @@ module Role =
     /// <see cref="GrantKey.forGrant"/>, that is an equal permission pattern and scope. IGrantStore
     /// addresses a grant by its key, so it could not revoke one such grant without the other. Merge
     /// their conditions into one grant, or move one of them to another role. Also throws
-    /// ArgumentException when a grant, its metadata, its permission pattern, or a segment of the pattern is null.
-    /// RoleBuilder.build and InMemoryRoleStore.Add call it; a custom IRoleStore should call it on
-    /// the roles it loads.
+    /// ArgumentException when a grant, its metadata, its permission pattern, or a segment of the pattern is
+    /// null, when a scope key or literal scope value holds an invisible, text-direction or control
+    /// character, or when a grant has no key because its text is not well-formed UTF-16 (see
+    /// <see cref="GrantKey.forGrant"/>). RoleBuilder.build and InMemoryRoleStore.Add call it; a
+    /// custom IRoleStore should call it on the roles it loads.
+    ///
+    /// It accepts a grant with an empty scope and no condition, which applies to every request,
+    /// because it cannot tell a deliberate one from a scope that was lost. RoleBuilder.grant and
+    /// grantWith reject such a grant, so a store should build its roles with RoleBuilder instead of
+    /// creating PermissionGrant records itself.
     let validate (role: Role) =
         if isNull (box role) then
             nullArg (nameof role)
@@ -832,6 +928,19 @@ module Role =
                 invalidArg
                     (nameof role)
                     $"Role '{RoleId.value role.Id}' has a grant with no metadata or no permission pattern, or with a null resource or action in its pattern."
+
+            let kind part =
+                $"{part} in the grant of '{grant.Permission}' in role '{RoleId.value role.Id}'"
+
+            // forGrant below rejects a null key, value or literal.
+            for KeyValue(key, value) in grant.Scope do
+                if not (isNull key) then
+                    Names.checkVisible (kind "scope key") (nameof role) key
+
+                match value with
+                | ScopeValue.Literal text when not (isNull text) ->
+                    Names.checkVisible (kind $"value of scope key '{key}'") (nameof role) text
+                | _ -> ()
 
         let duplicate =
             role.Grants
@@ -861,20 +970,24 @@ module Role =
 type IGrantStore =
     /// Sets RevokedAt to <c>at</c> and RevokedBy to <c>revokedBy</c> on the grants in the role
     /// whose <see cref="GrantKey.forGrant"/> equals <c>grantKey</c>. A grant that is already revoked
-    /// keeps its RevokedAt and RevokedBy, so they record the first revocation. Does nothing when
-    /// the role or key is not found.
+    /// keeps its RevokedAt and RevokedBy, so they record the first revocation. Returns true when
+    /// the role holds a grant with the key, which is then revoked, and false when nothing matched,
+    /// so nothing changed. InMemoryGrantStore throws ArgumentException for a key that
+    /// <see cref="GrantKey.create"/> would not return.
     abstract RevokeGrantAsync:
         roleId: RoleId *
         grantKey: GrantKey *
         revokedBy: PrincipalId *
         at: DateTimeOffset *
         cancellationToken: CancellationToken ->
-            Task
+            Task<bool>
 
     /// Sets RevokedAt and RevokedBy back to None on the grants in the role whose key is
     /// <c>grantKey</c>, so they are active again unless <see cref="GrantMetadata.ExpiresAt"/> has
-    /// passed. A grant that is not revoked is left as it is.
-    abstract ReinstateGrantAsync: roleId: RoleId * grantKey: GrantKey * cancellationToken: CancellationToken -> Task
+    /// passed. A grant that is not revoked is left as it is. Returns true when the role holds a
+    /// grant with the key or a revocation was recorded for it, and false when nothing matched.
+    abstract ReinstateGrantAsync:
+        roleId: RoleId * grantKey: GrantKey * cancellationToken: CancellationToken -> Task<bool>
 
 /// The proposed write that an <see cref="IGrantPolicy"/> evaluates: the principal adding the grant,
 /// the role, the grant, and caller-defined properties.

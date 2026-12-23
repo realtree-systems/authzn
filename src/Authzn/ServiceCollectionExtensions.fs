@@ -40,6 +40,16 @@ type GrantPolicyChain(policies: IEnumerable<IGrantPolicy>) =
                 return result
             }
 
+module internal Registration =
+
+    /// Throws when AddAuthzn has already registered a host, because the container resolves only the
+    /// last registration and the first configuration would be ignored without a sign. A host that the
+    /// application registered under a key does not conflict.
+    let ensureFirst (services: IServiceCollection) =
+        if services |> Seq.exists (fun service -> not service.IsKeyedService && service.ServiceType = typeof<AuthorizationHost>) then
+            invalidOp
+                "AddAuthzn has already been called on this service collection. A second call would replace the roles, assignments, stores and settings of the first. Configure them all in one call. To replace the first deliberately, such as in a test, remove its AuthorizationHost registration before calling AddAuthzn again."
+
 /// Extension methods for registering authorization services with the dependency injection container.
 [<Extension; AbstractClass; Sealed>]
 type ServiceCollectionExtensions =
@@ -47,11 +57,13 @@ type ServiceCollectionExtensions =
     /// Builds an AuthorizationHost from <c>configure</c> applied to
     /// AuthorizationConfig.defaultConfig, and registers the host, its AuthorizationEngine, and
     /// GrantPolicyChain as the IGrantPolicyChain, all as singletons. <c>configure</c> runs during
-    /// this call.
+    /// this call. Throws InvalidOperationException when AddAuthzn has already been called on
+    /// <c>services</c>.
     [<Extension>]
     static member AddAuthzn
         (services: IServiceCollection, configure: AuthorizationConfig -> AuthorizationConfig)
         =
+        Registration.ensureFirst services
         let config = configure AuthorizationConfig.defaultConfig
         let host = AuthorizationHost.build config
         services.AddSingleton<AuthorizationHost>(host) |> ignore
@@ -61,7 +73,8 @@ type ServiceCollectionExtensions =
 
     /// Builds an AuthorizationHost over the given stores and optional scope resolver, and registers
     /// the host, its AuthorizationEngine, and GrantPolicyChain as the IGrantPolicyChain, all as
-    /// singletons.
+    /// singletons. Throws InvalidOperationException when AddAuthzn has already been called on
+    /// <c>services</c>.
     [<Extension>]
     static member AddAuthzn
         (
@@ -70,6 +83,8 @@ type ServiceCollectionExtensions =
             assignmentStore: IAssignmentStore,
             ?scopeResolver: IScopeValueResolver
         ) =
+        Registration.ensureFirst services
+
         let config =
             AuthorizationConfig.defaultConfig
             |> AuthorizationConfig.useRoleStore roleStore

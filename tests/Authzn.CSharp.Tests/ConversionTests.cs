@@ -62,7 +62,10 @@ public class ConversionTests
     {
         Assert.Equal("alice", PrincipalRef.FromFs(new PrincipalRef("alice").ToFs()).Value);
         Assert.Equal("editor", RoleRef.FromFs(new RoleRef("editor").ToFs()).Value);
-        Assert.Equal("abc123", GrantRef.FromFs(new GrantRef("abc123").ToFs()).Value);
+        var key = new string('a', 64);
+        Assert.Equal(key, GrantRef.FromFs(new GrantRef(key).ToFs()).Value);
+        Assert.Equal(new GrantRef(key), new GrantRef(key.ToUpperInvariant()));
+        Assert.Throws<ArgumentException>(() => new GrantRef("abc123"));
     }
 
     [Theory]
@@ -70,7 +73,10 @@ public class ConversionTests
     [InlineData("   ")]
     [InlineData(" alice")]
     [InlineData("alice ")]
-    public void Identifiers_reject_empty_whitespace_and_padded_values(string invalid)
+    [InlineData("ali\u200Bce")]
+    [InlineData("\u202Ealice")]
+    [InlineData("ali\0ce")]
+    public void Identifiers_reject_empty_whitespace_padded_and_hidden_values(string invalid)
     {
         Assert.Throws<ArgumentException>(() => new PrincipalRef(invalid));
         Assert.Throws<ArgumentException>(() => new RoleRef(invalid));

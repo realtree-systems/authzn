@@ -161,3 +161,25 @@ let ``AddAuthzn returns IServiceCollection for chaining`` () =
         services.AddAuthzn(fun config -> config)
 
     Assert.Same(services, result)
+
+[<Fact>]
+let ``a second AddAuthzn call throws and leaves the first registration`` () =
+    let services = ServiceCollection() :> IServiceCollection
+    services.AddAuthzn(fun config -> config |> AuthorizationConfig.assign "user-1" "reader") |> ignore
+    let count = services.Count
+
+    Assert.Throws<System.InvalidOperationException>(fun () -> services.AddAuthzn(fun config -> config) |> ignore)
+    |> ignore
+
+    Assert.Throws<System.InvalidOperationException>(fun () ->
+        services.AddAuthzn(InMemoryRoleStore(), InMemoryAssignmentStore()) |> ignore)
+    |> ignore
+
+    Assert.Equal(count, services.Count)
+
+[<Fact>]
+let ``a host registered under a key does not count as an AddAuthzn call`` () =
+    let services = ServiceCollection() :> IServiceCollection
+    services.AddKeyedSingleton("partner", AuthorizationHost.build AuthorizationConfig.defaultConfig) |> ignore
+    services.AddAuthzn(fun config -> config) |> ignore
+    Assert.NotNull(services.BuildServiceProvider().GetRequiredService<AuthorizationHost>())

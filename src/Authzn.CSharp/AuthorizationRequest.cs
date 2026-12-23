@@ -40,7 +40,8 @@ public sealed class AuthorizationRequest
     /// <see langword="null"/>, and <see cref="ArgumentException"/> when <paramref name="principal"/>
     /// is default/invalid or <paramref name="scope"/> / <paramref name="attributes"/> holds a null
     /// key, null scope value, or duplicate key. A <see langword="null"/> <paramref name="scope"/>
-    /// or <paramref name="attributes"/> becomes an empty dictionary.
+    /// or <paramref name="attributes"/> becomes an empty dictionary, so a condition should require
+    /// the attributes it depends on (see <see cref="RoleBuilder.GrantIf"/>).
     /// </summary>
     public AuthorizationRequest(
         PrincipalRef principal,
@@ -58,13 +59,26 @@ public sealed class AuthorizationRequest
         Attributes = _attributesMap.IsEmpty ? Interop.EmptyAttributes : _attributesMap;
     }
 
-    /// <summary>Returns a copy of this request with the given scope.</summary>
-    public AuthorizationRequest WithScope(IReadOnlyDictionary<string, string> scope) =>
-        new(Principal, Permission, scope, Attributes);
+    /// <summary>
+    /// Returns a copy of this request with the given scope. Throws
+    /// <see cref="ArgumentNullException"/> when <paramref name="scope"/> is <see langword="null"/>.
+    /// </summary>
+    public AuthorizationRequest WithScope(IReadOnlyDictionary<string, string> scope)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        return new(Principal, Permission, scope, Attributes);
+    }
 
-    /// <summary>Returns a copy of this request with the given attributes.</summary>
-    public AuthorizationRequest WithAttributes(IReadOnlyDictionary<string, object> attributes) =>
-        new(Principal, Permission, Scope, attributes);
+    /// <summary>
+    /// Returns a copy of this request with the given attributes. Throws
+    /// <see cref="ArgumentNullException"/> when <paramref name="attributes"/> is
+    /// <see langword="null"/>, so attributes that failed to load are not taken for none.
+    /// </summary>
+    public AuthorizationRequest WithAttributes(IReadOnlyDictionary<string, object> attributes)
+    {
+        ArgumentNullException.ThrowIfNull(attributes);
+        return new(Principal, Permission, Scope, attributes);
+    }
 
     internal Fs.AuthorizationRequest ToFs()
     {

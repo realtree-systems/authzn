@@ -34,6 +34,8 @@ public sealed class Authorizer
     /// decision names the first such grant, in the order the assignment store returns the
     /// assignments and each role lists its grants. When no grant allows and one of them failed only
     /// on its condition, the result is <see cref="DenyReason.AttributeEvaluationFailed"/>.
+    /// When the scope resolver throws for a grant, the other grants are still tried, and the
+    /// exception is rethrown when none of them allows the request.
     /// </summary>
     public async Task<AuthorizationDecision> AuthorizeAsync(
         AuthorizationRequest request,
@@ -62,7 +64,9 @@ public sealed class Authorizer
     /// Returns the members of <paramref name="permissions"/> the principal holds in <paramref name="scope"/>:
     /// the batch form of <see cref="AuthorizeAsync(PrincipalRef, string, IReadOnlyDictionary{string, string}?, IReadOnlyDictionary{string, object}?, CancellationToken)"/>.
     /// A permission is in the result exactly when authorizing it on its own would allow. The principal's
-    /// assignments are read once, however many permissions are asked about.
+    /// assignments are read once, however many permissions are asked about. When the scope resolver
+    /// throws for a grant, the exception is rethrown only when a permission the grant covers is not
+    /// held through another one.
     /// </summary>
     /// <remarks>
     /// A string that <see cref="Permission.TryParse"/> rejects, including <see langword="null"/>
@@ -106,7 +110,9 @@ public sealed class Authorizer
     /// <summary>
     /// Returns, for each member of <paramref name="permissions"/> the principal holds in
     /// <paramref name="scope"/>, every grant that admits it and the role that carries each one. The
-    /// key set equals <see cref="AllowedAmongAsync"/>'s result for the same arguments.
+    /// key set equals <see cref="AllowedAmongAsync"/>'s result for the same arguments, except that an
+    /// exception from the scope resolver is always thrown, because the result would otherwise leave
+    /// out a grant.
     /// </summary>
     /// <remarks>
     /// <see cref="AuthorizeAsync(AuthorizationRequest, CancellationToken)"/> reports only the first allowing grant, so
@@ -192,7 +198,11 @@ public sealed class Authorizer
     /// <paramref name="scopeOf"/> and the attributes from <paramref name="attributesOf"/> (empty
     /// when it is <see langword="null"/>), would allow: when some active grant covers the
     /// permission, matches the candidate's scope, and has no condition or a condition that returns
-    /// true. A condition that throws counts as false.
+    /// true. A condition that throws counts as false. When the scope resolver throws for a grant, the
+    /// candidate's other grants are still tried, and the exception is rethrown when none of them
+    /// admits it. Throws <see cref="InvalidOperationException"/> when <paramref name="scopeOf"/> or
+    /// <paramref name="attributesOf"/> is called and returns <see langword="null"/>, which usually
+    /// means a value failed to load. Each is called only when a grant needs its result.
     /// </summary>
     public async Task<IReadOnlyList<T>> FilterAsync<T>(
         PrincipalRef principal,
@@ -205,9 +215,12 @@ public sealed class Authorizer
         ArgumentNullException.ThrowIfNull(candidates);
         ArgumentNullException.ThrowIfNull(scopeOf);
 
-        var scopeFn = FSharpFunc<T, FSharpMap<string, string>>.FromConverter(item => Interop.ToStringMap(scopeOf(item)));
+        var scopeFn = FSharpFunc<T, FSharpMap<string, string>>.FromConverter(item => Interop.ToStringMap(
+            scopeOf(item) ?? throw new InvalidOperationException($"{nameof(scopeOf)} returned null for a candidate.")));
         var attrsFn = FSharpFunc<T, FSharpMap<string, object>>.FromConverter(
-            item => Interop.ToObjectMap(attributesOf is null ? null : attributesOf(item)));
+            item => Interop.ToObjectMap(attributesOf is null
+                ? null
+                : attributesOf(item) ?? throw new InvalidOperationException($"{nameof(attributesOf)} returned null for a candidate.")));
 
         var result = await Fs.Engine
             .filterAsync(_host.Engine, cancellationToken, principal.ToFs(), Permission.Parse(permission).ToFs(), candidates, scopeFn, attrsFn)
@@ -224,7 +237,9 @@ public sealed class Authorizer
     /// resources, so it can return <see langword="true"/> when <see cref="FilterAsync{T}"/> over
     /// the actual resources returns an empty list. ABAC conditions are not evaluated (the method
     /// takes no attributes), so a grant with a condition counts as if the condition passed. Do not
-    /// use it as the only check before acting on a resource or returning one.
+    /// use it as the only check before acting on a resource or returning one. When the scope
+    /// resolver throws for a grant, the exception is rethrown when no other grant admits
+    /// <paramref name="partialScope"/>.
     /// </summary>
     public Task<bool> MayAnyAsync(
         PrincipalRef principal,
@@ -252,7 +267,7 @@ public sealed class Authorizer
     /// condition, or when a marker returns <see langword="null"/> from
     /// <see cref="ScopeValueResolver.EnumerateScopeAsync"/> or no scope resolver is configured
     /// (use <see cref="FilterAsync{T}"/> for collections governed by conditions or non-enumerable
-    /// scopes).
+    /// scopes). An exception from the scope resolver is always thrown.
     /// </summary>
     public async Task<ScopeConstraint> VisibleScopeAsync(
         PrincipalRef principal,
@@ -298,21 +313,25 @@ public sealed class Authorizer
 
     /// <summary>
     /// Revokes every assignment of <paramref name="role"/> to <paramref name="principal"/> in the
-    /// in-memory assignment store; an assignment added afterwards is not revoked. Throws
-    /// <see cref="InvalidOperationException"/> when the authorizer uses a custom assignment store.
+    /// in-memory assignment store; an assignment added afterwards is not revoked. Returns
+    /// <see langword="false"/> when there is none, so nothing was revoked; ids are compared as exact,
+    /// case-sensitive text. Throws <see cref="InvalidOperationException"/> when the authorizer uses a
+    /// custom assignment store.
     /// </summary>
-    public void Revoke(PrincipalRef principal, RoleRef role) => _host.Revoke(principal.ToFs(), role.ToFs());
+    public bool Revoke(PrincipalRef principal, RoleRef role) => _host.Revoke(principal.ToFs(), role.ToFs());
 
     /// <summary>
     /// Revokes the grant of <paramref name="role"/> whose <see cref="PermissionGrant.Key"/> is
     /// <paramref name="grant"/> in the in-memory role store, without removing the role: its
     /// <see cref="GrantMetadata.RevokedBy"/> becomes <paramref name="revokedBy"/> and its
     /// <see cref="GrantMetadata.RevokedAt"/> the authorizer's current time. A grant that is already
-    /// revoked keeps its first revocation, and an unknown role or key changes nothing. Throws
+    /// revoked keeps its first revocation. Returns <see langword="true"/> when the role holds the
+    /// grant, which is then revoked, and <see langword="false"/> when nothing matched, so nothing was
+    /// revoked. Throws
     /// <see cref="InvalidOperationException"/> when the authorizer uses a custom role store; such a
     /// store revokes a grant by returning it with <see cref="GrantMetadata.RevokedAt"/> set.
     /// </summary>
-    public void RevokeGrant(RoleRef role, GrantRef grant, PrincipalRef revokedBy) =>
+    public bool RevokeGrant(RoleRef role, GrantRef grant, PrincipalRef revokedBy) =>
         _host.RevokeGrant(role.ToFs(), grant.ToFs(), revokedBy.ToFs());
 
     /// <summary>
@@ -320,8 +339,8 @@ public sealed class Authorizer
     /// grant of <paramref name="role"/> whose key is <paramref name="grant"/> in the in-memory role
     /// store, so it is active again unless its <see cref="GrantMetadata.ExpiresAt"/> has passed. A
     /// revocation is cleared even when the current version of the role does not hold the grant.
-    /// Otherwise an unknown role or key changes nothing. Throws <see cref="InvalidOperationException"/> when the
+    /// Returns <see langword="false"/>, changing nothing, when neither the role nor a recorded revocation has the key. Throws <see cref="InvalidOperationException"/> when the
     /// authorizer uses a custom role store.
     /// </summary>
-    public void ReinstateGrant(RoleRef role, GrantRef grant) => _host.ReinstateGrant(role.ToFs(), grant.ToFs());
+    public bool ReinstateGrant(RoleRef role, GrantRef grant) => _host.ReinstateGrant(role.ToFs(), grant.ToFs());
 }

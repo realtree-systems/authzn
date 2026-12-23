@@ -17,6 +17,9 @@ let private makeRole () : Role =
 
 let private grantKey (role: Role) = GrantKey.forGrant role.Grants[0]
 
+/// A well-formed key that names none of the grants in these tests.
+let private unknownKey = GrantKey.create (String('0', 64))
+
 [<Fact>]
 let ``forGrant leaves metadata out of the key`` () =
     let g1 =
@@ -104,7 +107,7 @@ let ``revoke stamps RevokedAt + RevokedBy on the matching grant`` () =
         let grantStore = InMemoryGrantStore(roleStore) :> IGrantStore
         let key = grantKey role
         let at = DateTimeOffset.UtcNow
-        do! grantStore.RevokeGrantAsync(role.Id, key, testPrincipal, at, CancellationToken.None)
+        let! _ = grantStore.RevokeGrantAsync(role.Id, key, testPrincipal, at, CancellationToken.None)
         let! refreshed = (roleStore :> IRoleStore).GetRoleAsync(role.Id, CancellationToken.None)
         let updated = refreshed.Value.Grants[0]
         Assert.Equal(Some at, updated.Metadata.RevokedAt)
@@ -120,8 +123,8 @@ let ``revoking an already-revoked grant keeps the first RevokedAt and RevokedBy`
         let grantStore = InMemoryGrantStore(roleStore) :> IGrantStore
         let key = grantKey role
         let first = DateTimeOffset.UtcNow
-        do! grantStore.RevokeGrantAsync(role.Id, key, testPrincipal, first, CancellationToken.None)
-        do! grantStore.RevokeGrantAsync(role.Id, key, PrincipalId "someone-else", first.AddHours 1.0, CancellationToken.None)
+        let! _ = grantStore.RevokeGrantAsync(role.Id, key, testPrincipal, first, CancellationToken.None)
+        let! _ = grantStore.RevokeGrantAsync(role.Id, key, PrincipalId "someone-else", first.AddHours 1.0, CancellationToken.None)
         let! refreshed = (roleStore :> IRoleStore).GetRoleAsync(role.Id, CancellationToken.None)
         let updated = refreshed.Value.Grants[0]
         Assert.Equal(Some first, updated.Metadata.RevokedAt)
@@ -136,8 +139,8 @@ let ``reinstate clears RevokedAt + RevokedBy`` () =
         roleStore.Add(role)
         let grantStore = InMemoryGrantStore(roleStore) :> IGrantStore
         let key = grantKey role
-        do! grantStore.RevokeGrantAsync(role.Id, key, testPrincipal, DateTimeOffset.UtcNow, CancellationToken.None)
-        do! grantStore.ReinstateGrantAsync(role.Id, key, CancellationToken.None)
+        let! _ = grantStore.RevokeGrantAsync(role.Id, key, testPrincipal, DateTimeOffset.UtcNow, CancellationToken.None)
+        let! _ = grantStore.ReinstateGrantAsync(role.Id, key, CancellationToken.None)
         let! refreshed = (roleStore :> IRoleStore).GetRoleAsync(role.Id, CancellationToken.None)
         let updated = refreshed.Value.Grants[0]
         Assert.Equal(None, updated.Metadata.RevokedAt)
@@ -149,8 +152,11 @@ let ``revoke on unknown role is a no-op`` () =
     task {
         let roleStore = InMemoryRoleStore()
         let grantStore = InMemoryGrantStore(roleStore) :> IGrantStore
-        let key = GrantKey.create "deadbeef"
-        do! grantStore.RevokeGrantAsync(RoleId "missing", key, testPrincipal, DateTimeOffset.UtcNow, CancellationToken.None)
+        let key = unknownKey
+        let! revoked = grantStore.RevokeGrantAsync(RoleId "missing", key, testPrincipal, DateTimeOffset.UtcNow, CancellationToken.None)
+        let! reinstated = grantStore.ReinstateGrantAsync(RoleId "missing", key, CancellationToken.None)
+        Assert.False revoked
+        Assert.False reinstated
         let! r = (roleStore :> IRoleStore).GetRoleAsync(RoleId "missing", CancellationToken.None)
         Assert.Equal(None, r)
     }
@@ -162,7 +168,10 @@ let ``revoke on unknown grant inside a known role is a no-op`` () =
         let roleStore = InMemoryRoleStore()
         roleStore.Add(role)
         let grantStore = InMemoryGrantStore(roleStore) :> IGrantStore
-        do! grantStore.RevokeGrantAsync(role.Id, GrantKey.create "deadbeef", testPrincipal, DateTimeOffset.UtcNow, CancellationToken.None)
+        let! revoked = grantStore.RevokeGrantAsync(role.Id, unknownKey, testPrincipal, DateTimeOffset.UtcNow, CancellationToken.None)
+        let! reinstated = grantStore.ReinstateGrantAsync(role.Id, unknownKey, CancellationToken.None)
+        Assert.False revoked
+        Assert.False reinstated
         let! refreshed = (roleStore :> IRoleStore).GetRoleAsync(role.Id, CancellationToken.None)
         Assert.Equal(None, refreshed.Value.Grants[0].Metadata.RevokedAt)
     }
@@ -176,7 +185,7 @@ let ``revoke then evaluate denies with GrantNotActive`` () =
         let grantStore = InMemoryGrantStore(roleStore) :> IGrantStore
         let assignmentStore = InMemoryAssignmentStore()
         assignmentStore.Add(Assignment.create testPrincipal role.Id)
-        do! grantStore.RevokeGrantAsync(role.Id, grantKey role, testPrincipal, DateTimeOffset.UtcNow, CancellationToken.None)
+        let! _ = grantStore.RevokeGrantAsync(role.Id, grantKey role, testPrincipal, DateTimeOffset.UtcNow, CancellationToken.None)
         let engine = AuthorizationEngine.create roleStore assignmentStore
         let req =
             AuthorizationRequest.create testPrincipal (PermissionId.create "documents" "read")
@@ -212,7 +221,7 @@ let ``AuthorizationHost.RevokeGrant records the engine's time and ReinstateGrant
             |> Engine.evaluateAsync host.Engine CancellationToken.None
 
         let readKey = GrantKey.forGrant role.Grants.Head
-        host.RevokeGrant(role.Id, readKey, PrincipalId "admin")
+        host.RevokeGrant(role.Id, readKey, PrincipalId "admin") |> ignore
 
         let! stored = (roleStore :> IRoleStore).GetRoleAsync(role.Id, CancellationToken.None)
         let read, write = stored.Value.Grants[0], stored.Value.Grants[1]
@@ -225,7 +234,7 @@ let ``AuthorizationHost.RevokeGrant records the engine's time and ReinstateGrant
         Assert.Equal(Denied DenyReason.GrantNotActive, readRevoked)
         Assert.True(writeKept.IsAllowed)
 
-        host.ReinstateGrant(role.Id, readKey)
+        host.ReinstateGrant(role.Id, readKey) |> ignore
 
         let! readReinstated = decide "docs:read"
         Assert.True(readReinstated.IsAllowed)
@@ -242,12 +251,12 @@ let ``AuthorizationHost.RevokeGrant and ReinstateGrant throw with a custom role 
         |> AuthorizationConfig.useRoleStore customRoleStore
         |> AuthorizationHost.build
 
-    let key = GrantKey.create "deadbeef"
+    let key = unknownKey
 
-    Assert.Throws<InvalidOperationException>(fun () -> host.RevokeGrant(RoleId "r", key, PrincipalId "admin"))
+    Assert.Throws<InvalidOperationException>(fun () -> host.RevokeGrant(RoleId "r", key, PrincipalId "admin") |> ignore)
     |> ignore
 
-    Assert.Throws<InvalidOperationException>(fun () -> host.ReinstateGrant(RoleId "r", key))
+    Assert.Throws<InvalidOperationException>(fun () -> host.ReinstateGrant(RoleId "r", key) |> ignore)
     |> ignore
 
 [<Fact>]
@@ -266,7 +275,7 @@ let ``AddRole preserves per-grant revocations on matching GrantKeys until Reinst
             |> AuthorizationHost.build
 
         let readKey = GrantKey.forGrant initial.Grants.Head
-        host.RevokeGrant(RoleId "ops", readKey, PrincipalId "security")
+        host.RevokeGrant(RoleId "ops", readKey, PrincipalId "security") |> ignore
 
         // Updating the role to add metrics:read must not silently resurrect the revoked docs:read grant.
         let updated =
@@ -289,7 +298,7 @@ let ``AddRole preserves per-grant revocations on matching GrantKeys until Reinst
         Assert.Equal(Denied DenyReason.GrantNotActive, readAfterUpdate)
         Assert.True(metricsAfterUpdate.IsAllowed)
 
-        host.ReinstateGrant(RoleId "ops", readKey)
+        host.ReinstateGrant(RoleId "ops", readKey) |> ignore
 
         let! readAfterReinstate =
             AuthorizationRequest.create testPrincipal (PermissionId.parse "docs:read")
@@ -327,7 +336,7 @@ let private mayEdit (host: AuthorizationHost) =
 let ``a revocation survives a version of the role without the grant`` () =
     task {
         let host, withEdit, withoutEdit, editKey = hostWithTwoGrants ()
-        host.RevokeGrant(RoleId "ops", editKey, PrincipalId "security")
+        host.RevokeGrant(RoleId "ops", editKey, PrincipalId "security") |> ignore
 
         host.AddRole withoutEdit
         host.AddRole withoutEdit
@@ -335,7 +344,7 @@ let ``a revocation survives a version of the role without the grant`` () =
         let! readded = mayEdit host
         Assert.Equal(Denied DenyReason.GrantNotActive, readded)
 
-        host.ReinstateGrant(RoleId "ops", editKey)
+        host.ReinstateGrant(RoleId "ops", editKey) |> ignore
         host.AddRole withoutEdit
         host.AddRole withEdit
         let! reinstated = mayEdit host
@@ -346,9 +355,9 @@ let ``a revocation survives a version of the role without the grant`` () =
 let ``a grant can be reinstated while the role does not hold it`` () =
     task {
         let host, withEdit, withoutEdit, editKey = hostWithTwoGrants ()
-        host.RevokeGrant(RoleId "ops", editKey, PrincipalId "security")
+        host.RevokeGrant(RoleId "ops", editKey, PrincipalId "security") |> ignore
         host.AddRole withoutEdit
-        host.ReinstateGrant(RoleId "ops", editKey)
+        host.ReinstateGrant(RoleId "ops", editKey) |> ignore
         host.AddRole withEdit
 
         let! decision = mayEdit host
@@ -359,7 +368,7 @@ let ``a grant can be reinstated while the role does not hold it`` () =
 let ``a revocation does not carry over to another role with an equal grant`` () =
     task {
         let host, withEdit, _, editKey = hostWithTwoGrants ()
-        host.RevokeGrant(RoleId "ops", editKey, PrincipalId "security")
+        host.RevokeGrant(RoleId "ops", editKey, PrincipalId "security") |> ignore
         host.AddRole { withEdit with Id = RoleId "other" }
         host.AddAssignment(Assignment.create testPrincipal (RoleId "other"))
 
@@ -376,7 +385,7 @@ let ``revoking a grant that has only RevokedBy keeps the first revoker`` () =
         let store = InMemoryRoleStore()
         store.Add { role with Grants = [ grant ] }
 
-        do!
+        let! _ =
             (InMemoryGrantStore store :> IGrantStore)
                 .RevokeGrantAsync(role.Id, grantKey role, PrincipalId "second", DateTimeOffset.UnixEpoch, CancellationToken.None)
 
@@ -391,3 +400,52 @@ let ``a role with a grant that has null metadata is rejected`` () =
 
     Assert.Throws<ArgumentException>(fun () -> InMemoryRoleStore().Add { role with Grants = [ grant ] })
     |> ignore
+
+[<Fact>]
+let ``revoking and reinstating a grant report whether anything matched`` () =
+    let host, _, withoutEdit, editKey = hostWithTwoGrants ()
+    let ops, admin = RoleId "ops", PrincipalId "admin"
+
+    Assert.True(host.RevokeGrant(ops, editKey, admin))
+    Assert.True(host.RevokeGrant(ops, editKey, admin), "already revoked")
+    Assert.False(host.RevokeGrant(RoleId "Ops", editKey, admin), "role id in another case")
+    Assert.False(host.RevokeGrant(ops, unknownKey, admin), "no such grant")
+
+    host.AddRole withoutEdit
+    Assert.False(host.RevokeGrant(ops, editKey, admin), "the role no longer holds the grant")
+    Assert.True(host.ReinstateGrant(ops, editKey), "a recorded revocation is cleared")
+    Assert.False(host.ReinstateGrant(ops, editKey), "nothing left to clear")
+
+[<Fact>]
+let ``a grant key in upper case names the same grant`` () =
+    task {
+        let host, _, _, editKey = hostWithTwoGrants ()
+        let upper = GrantKey.create (editKey.Value.ToUpperInvariant())
+        Assert.Equal(editKey, upper)
+        Assert.True(host.RevokeGrant(RoleId "ops", upper, PrincipalId "admin"))
+
+        let! decision = mayEdit host
+        Assert.Equal(Denied DenyReason.GrantNotActive, decision)
+    }
+
+[<Fact>]
+let ``text that cannot be a grant key is rejected`` () =
+    let host, _, _, editKey = hostWithTwoGrants ()
+    let text = editKey.Value
+
+    for invalid in [ null; ""; "deadbeef"; " " + text; text + "0"; text.Substring 1 + "g"; text.Substring 1 + "\u0661" ] do
+        Assert.Throws<ArgumentException>(fun () -> GrantKey.create invalid |> ignore) |> ignore
+
+    // The union case skips create, so the host checks the key as well.
+    for invalid in [ GrantKey(text.ToUpperInvariant()); GrantKey "deadbeef"; GrantKey null ] do
+        Assert.Throws<ArgumentException>(fun () -> host.RevokeGrant(RoleId "ops", invalid, PrincipalId "admin") |> ignore)
+        |> ignore
+
+[<Fact>]
+let ``forGrant rejects text with an unpaired surrogate`` () =
+    // UTF-8 would replace both values with U+FFFD, giving two different scopes one key.
+    for value in [ String('\uD800', 1); String('\uDC00', 1) ] do
+        Assert.Throws<ArgumentException>(fun () -> keyOf "docs:read" [ "tenant", ScopeValue.Literal value ] |> ignore)
+        |> ignore
+
+    keyOf "docs:read" [ "tenant", ScopeValue.Literal "\U0001F600" ] |> ignore

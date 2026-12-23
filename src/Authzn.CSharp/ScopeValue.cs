@@ -13,11 +13,16 @@ public abstract record ScopeValue
 {
     private ScopeValue() { }
 
-    /// <summary>The requested value must be exactly <see cref="Value"/>.</summary>
+    /// <summary>
+    /// The requested value must be exactly <see cref="Value"/>. Building a role throws
+    /// <see cref="ArgumentException"/> when a scope key or literal of a grant holds an invisible,
+    /// text-direction or control character.
+    /// </summary>
     public sealed record Literal : ScopeValue
     {
         /// <summary>
-        /// Creates a literal. Any text is allowed, including text that starts with <c>@</c>.
+        /// Creates a literal. The text may start with <c>@</c>. It is checked for invisible,
+        /// text-direction and control characters when the role is built.
         /// Throws <see cref="ArgumentNullException"/> when <paramref name="value"/> is null.
         /// </summary>
         public Literal(string value) => Value = value ?? throw new ArgumentNullException(nameof(value));
@@ -34,7 +39,8 @@ public abstract record ScopeValue
     {
         /// <summary>
         /// Creates a marker by name, e.g. <c>principal</c>. Throws <see cref="ArgumentException"/>
-        /// when the name is null or empty, holds whitespace, or starts with <c>@</c>.
+        /// when the name is null or empty, holds whitespace or an invisible, text-direction or
+        /// control character, or starts with <c>@</c>.
         /// </summary>
         public Marker(string name) => Name = Fs.MarkerNameModule.create(name).Value;
 
@@ -52,7 +58,7 @@ public abstract record ScopeValue
     /// Reads the text form, for configuration and storage: <c>@name</c> is the marker <c>name</c>,
     /// <c>@@text</c> is the literal <c>@text</c>, and anything else is a literal. Throws
     /// <see cref="ArgumentException"/> when <paramref name="text"/> is null, or starts with
-    /// <c>@</c> (not <c>@@</c>) followed by an empty name or a name that holds whitespace.
+    /// <c>@</c> (not <c>@@</c>) followed by a name that <see cref="Marker"/> rejects.
     /// </summary>
     public static ScopeValue Parse(string text) => FromFs(Fs.ScopeValueModule.parse(text));
 
