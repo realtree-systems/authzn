@@ -37,10 +37,15 @@ public sealed class RoleBuilder
 
     /// <summary>
     /// Adds an unconfined grant, as <see cref="GrantEverywhere(string)"/> does, carrying
-    /// <paramref name="metadata"/>.
+    /// <paramref name="metadata"/>. Throws <see cref="ArgumentNullException"/> when
+    /// <paramref name="metadata"/> is <see langword="null"/>, so an expiry that failed to load is not
+    /// dropped.
     /// </summary>
-    public RoleBuilder GrantEverywhere(string permission, GrantMetadata metadata) =>
-        Add(permission, null, null, metadata, everywhere: true);
+    public RoleBuilder GrantEverywhere(string permission, GrantMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        return Add(permission, null, null, metadata, everywhere: true);
+    }
 
     /// <summary>
     /// Adds a grant confined to <paramref name="scope"/>, where each value is a
@@ -67,27 +72,37 @@ public sealed class RoleBuilder
     /// condition that throws counts as false. When the condition fails and no other grant allows
     /// the request,
     /// <see cref="Authorizer.AuthorizeAsync(AuthorizationRequest, System.Threading.CancellationToken)"/>
-    /// returns <see cref="DenyReason.AttributeEvaluationFailed"/>.
+    /// returns <see cref="DenyReason.AttributeEvaluationFailed"/>. Throws
+    /// <see cref="ArgumentNullException"/> when <paramref name="condition"/> is
+    /// <see langword="null"/>, because the grant would then be unconditional.
     /// </summary>
     public RoleBuilder GrantIf(
         string permission,
         Func<IReadOnlyDictionary<string, object>, bool> condition,
-        IReadOnlyDictionary<string, ScopeValue>? scope = null) =>
-        Add(permission, scope is null ? null : Interop.ToGrantScope(scope), condition, null, everywhere: false);
+        IReadOnlyDictionary<string, ScopeValue>? scope = null)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+        return Add(permission, scope is null ? null : Interop.ToGrantScope(scope), condition, null, everywhere: false);
+    }
 
     /// <summary>
     /// Adds a grant carrying <paramref name="metadata"/>, confined by <paramref name="scope"/>,
     /// <paramref name="condition"/>, or both. Throws <see cref="ArgumentException"/> when
     /// <paramref name="scope"/> is empty, or when <paramref name="scope"/> and
     /// <paramref name="condition"/> are both <see langword="null"/>; use
-    /// <see cref="GrantEverywhere(string, GrantMetadata)"/> for an unconfined grant.
+    /// <see cref="GrantEverywhere(string, GrantMetadata)"/> for an unconfined grant. Throws
+    /// <see cref="ArgumentNullException"/> when <paramref name="metadata"/> is
+    /// <see langword="null"/>.
     /// </summary>
     public RoleBuilder Grant(
         string permission,
         GrantMetadata metadata,
         IReadOnlyDictionary<string, ScopeValue>? scope = null,
-        Func<IReadOnlyDictionary<string, object>, bool>? condition = null) =>
-        Add(permission, scope is null ? null : Interop.ToGrantScope(scope), condition, metadata, everywhere: false);
+        Func<IReadOnlyDictionary<string, object>, bool>? condition = null)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        return Add(permission, scope is null ? null : Interop.ToGrantScope(scope), condition, metadata, everywhere: false);
+    }
 
     /// <summary>
     /// Builds the configured <see cref="Role"/>. Throws <see cref="ArgumentException"/> when two

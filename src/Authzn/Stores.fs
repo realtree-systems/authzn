@@ -12,57 +12,94 @@ type InMemoryRoleStore() =
     [<VolatileField>]
     let mutable roles: Map<RoleId, Role> = Map.empty
 
-    /// Adds the role, replacing any role with the same Id. If the replaced role had grants revoked
-    /// (e.g. via <see cref="InMemoryGrantStore"/>), a grant in the new role with the same
-    /// <see cref="GrantKey.forGrant"/> whose incoming RevokedAt and RevokedBy are None inherits
-    /// that revocation until explicitly reinstated. Throws ArgumentException when two grants have
+    /// The RevokedAt and RevokedBy of every revoked grant, by role and key. It is kept apart from the
+    /// roles so a revocation outlasts a version of the role that does not hold the grant. Read and
+    /// written only under the lock.
+    let mutable revocations: Map<RoleId * GrantKey, DateTimeOffset option * PrincipalId option> =
+        Map.empty
+
+    let isRevoked (metadata: GrantMetadata) =
+        metadata.RevokedAt.IsSome || metadata.RevokedBy.IsSome
+
+    /// Stores the role and records the revocation of each of its revoked grants. Call it under the
+    /// lock.
+    let store (role: Role) =
+        for g in role.Grants do
+            if isRevoked g.Metadata then
+                revocations <-
+                    revocations.Add((role.Id, GrantKey.forGrant g), (g.Metadata.RevokedAt, g.Metadata.RevokedBy))
+
+        roles <- roles.Add(role.Id, role)
+
+    /// Returns the role with <c>transform</c> applied to the metadata of the grants with this key.
+    let mapGrant (key: GrantKey) (transform: GrantMetadata -> GrantMetadata) (role: Role) =
+        { role with
+            Grants =
+                role.Grants
+                |> List.map (fun g ->
+                    if GrantKey.forGrant g = key then
+                        { g with Metadata = transform g.Metadata }
+                    else
+                        g) }
+
+    /// Adds the role, replacing any role with the same Id. A grant whose RevokedAt and RevokedBy are
+    /// both None inherits the revocation of the grant with the same <see cref="GrantKey.forGrant"/>
+    /// in any earlier version of the role, until <see cref="InMemoryGrantStore"/> or
+    /// AuthorizationHost.ReinstateGrant reinstates it. Throws ArgumentException when two grants have
     /// the same permission pattern and scope (see <see cref="Role.validate"/>).
     member _.Add(role: Role) =
         Role.validate role
 
         lock sync (fun () ->
-            let merged =
-                match roles.TryFind role.Id with
-                | None -> role
-                | Some existing ->
-                    let revokedByKey =
-                        existing.Grants
-                        |> List.choose (fun g ->
-                            if g.Metadata.RevokedAt.IsSome || g.Metadata.RevokedBy.IsSome then
-                                Some(GrantKey.forGrant g, (g.Metadata.RevokedAt, g.Metadata.RevokedBy))
-                            else
-                                None)
-                        |> Map.ofList
-
-                    if revokedByKey.IsEmpty then
-                        role
+            let grants =
+                role.Grants
+                |> List.map (fun g ->
+                    if isRevoked g.Metadata then
+                        g
                     else
-                        let grants =
-                            role.Grants
-                            |> List.map (fun g ->
-                                if g.Metadata.RevokedAt.IsNone && g.Metadata.RevokedBy.IsNone then
-                                    match revokedByKey.TryFind(GrantKey.forGrant g) with
-                                    | Some(revokedAt, revokedBy) ->
-                                        { g with
-                                            Metadata =
-                                                { g.Metadata with
-                                                    RevokedAt = revokedAt
-                                                    RevokedBy = revokedBy } }
-                                    | None -> g
-                                else
-                                    g)
+                        match revocations.TryFind((role.Id, GrantKey.forGrant g)) with
+                        | Some(revokedAt, revokedBy) ->
+                            { g with
+                                Metadata =
+                                    { g.Metadata with
+                                        RevokedAt = revokedAt
+                                        RevokedBy = revokedBy } }
+                        | None -> g)
 
-                        { role with Grants = grants }
+            store { role with Grants = grants })
 
-            roles <- roles.Add(role.Id, merged))
-
-    /// Replaces the role with this id by <c>update role</c>, holding the write lock from the read to
-    /// the write so a concurrent Add or Update cannot be lost. Does nothing when there is no such
-    /// role.
-    member internal _.Update(id: RoleId, update: Role -> Role) =
+    /// Sets RevokedAt and RevokedBy on the grant of the role with this key, unless its RevokedAt is
+    /// already set. Holds the write lock from the read to the write, so a concurrent change cannot
+    /// be lost. Does nothing when the role or the key is not found.
+    member internal _.RevokeGrant(id: RoleId, key: GrantKey, revokedBy: PrincipalId, at: DateTimeOffset) =
         lock sync (fun () ->
             match roles.TryFind id with
-            | Some role -> roles <- roles.Add(id, update role)
+            | Some role ->
+                role
+                |> mapGrant key (fun m ->
+                    match m.RevokedAt with
+                    | Some _ -> m
+                    | None ->
+                        { m with
+                            RevokedAt = Some at
+                            RevokedBy = Some revokedBy })
+                |> store
+            | None -> ())
+
+    /// Clears the revocation of the grant with this key, under the write lock, whether or not the
+    /// current version of the role holds the grant. Does nothing when the role is not found.
+    member internal _.ReinstateGrant(id: RoleId, key: GrantKey) =
+        lock sync (fun () ->
+            match roles.TryFind id with
+            | Some role ->
+                revocations <- revocations.Remove((id, key))
+
+                role
+                |> mapGrant key (fun m ->
+                    { m with
+                        RevokedAt = None
+                        RevokedBy = None })
+                |> store
             | None -> ())
 
     interface IRoleStore with
@@ -131,46 +168,17 @@ type InMemoryAssignmentStore() =
 /// on grants of one role do not lose each other's changes. An unknown role or key leaves the store
 /// unchanged, and a grant that is already revoked keeps its RevokedAt and RevokedBy.
 type InMemoryGrantStore(roleStore: InMemoryRoleStore) =
-    let updateGrant (role: Role) (key: GrantKey) (transform: GrantMetadata -> GrantMetadata) =
-        let newGrants =
-            role.Grants
-            |> List.map (fun g ->
-                if GrantKey.forGrant g = key then
-                    { g with Metadata = transform g.Metadata }
-                else
-                    g)
-
-        { role with Grants = newGrants }
 
     member internal _.Revoke(roleId: RoleId, grantKey: GrantKey, revokedBy: PrincipalId, at: DateTimeOffset) =
         RoleId.validate (nameof roleId) roleId
         GrantKey.validate (nameof grantKey) grantKey
         PrincipalId.validate (nameof revokedBy) revokedBy
-
-        roleStore.Update(
-            roleId,
-            fun role ->
-                updateGrant role grantKey (fun m ->
-                    match m.RevokedAt with
-                    | Some _ -> m
-                    | None ->
-                        { m with
-                            RevokedAt = Some at
-                            RevokedBy = Some revokedBy })
-        )
+        roleStore.RevokeGrant(roleId, grantKey, revokedBy, at)
 
     member internal _.Reinstate(roleId: RoleId, grantKey: GrantKey) =
         RoleId.validate (nameof roleId) roleId
         GrantKey.validate (nameof grantKey) grantKey
-
-        roleStore.Update(
-            roleId,
-            fun role ->
-                updateGrant role grantKey (fun m ->
-                    { m with
-                        RevokedAt = None
-                        RevokedBy = None })
-        )
+        roleStore.ReinstateGrant(roleId, grantKey)
 
     interface IGrantStore with
         member store.RevokeGrantAsync(roleId, grantKey, revokedBy, at, _cancellationToken) =

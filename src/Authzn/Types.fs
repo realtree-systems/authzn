@@ -215,10 +215,12 @@ module PermissionPattern =
 
     /// True when <c>pattern</c> covers <c>permission</c>: each of its segments is any, or exactly
     /// the permission's resource or action. This is the rule every Engine function applies to a
-    /// grant's pattern.
+    /// grant's pattern. A null segment, which a store can produce by deserializing straight into the
+    /// record, covers nothing.
     let covers (permission: PermissionId) (pattern: PermissionPattern) =
         let segmentCovers (segment: Segment<'Name>) (name: 'Name) =
             match segment with
+            | missing when isNull (box missing) -> false
             | Segment.Any -> true
             | Segment.Exactly exact -> exact = name
 
@@ -495,8 +497,8 @@ module ScopeValue =
     let formatScope (scope: GrantScope) : Map<string, string> = scope |> Map.map (fun _ value -> format value)
 
 /// Metadata on a permission grant, every field optional: who added it, why, who consented and
-/// when, when it expires, and whether it is revoked. Authzn reads only ExpiresAt and RevokedAt (through
-/// <see cref="GrantMetadata.isActiveAt"/>), and InMemoryGrantStore writes RevokedAt and RevokedBy;
+/// when, when it expires, and whether it is revoked. Authzn reads only ExpiresAt, RevokedAt and RevokedBy
+/// (through <see cref="GrantMetadata.isActiveAt"/>), and InMemoryGrantStore writes RevokedAt and RevokedBy;
 /// the other fields are stored for the caller. Use <see cref="GrantMetadata.empty"/> when none is
 /// needed.
 type GrantMetadata =
@@ -519,7 +521,8 @@ type GrantMetadata =
       /// When the grant was revoked. Some makes the grant inactive whatever the time;
       /// IGrantStore.ReinstateGrantAsync sets it back to None.
       RevokedAt: DateTimeOffset option
-      /// The principal who revoked the grant.
+      /// The principal who revoked the grant. Some makes the grant inactive even when RevokedAt is
+      /// None, so clear both to reinstate it.
       RevokedBy: PrincipalId option }
 
 /// Functions for creating and inspecting grant metadata.
@@ -558,8 +561,8 @@ type PermissionGrant =
       /// condition that throws counts as false. A failing condition withholds only this grant, so
       /// another grant can still allow the request.
       Condition: (AttributeBag -> bool) option
-      /// Audit and lifecycle metadata; its ExpiresAt and RevokedAt decide whether the grant is
-      /// active. Use <see cref="GrantMetadata.empty"/> when none is needed.
+      /// Audit and lifecycle metadata; its ExpiresAt, RevokedAt and RevokedBy decide whether the
+      /// grant is active. Use <see cref="GrantMetadata.empty"/> when none is needed.
       Metadata: GrantMetadata }
 
 /// A named list of grants that assignments give to principals. A role has no time bounds or
@@ -808,13 +811,26 @@ module Role =
     /// Throws ArgumentException when two grants in the role have the same
     /// <see cref="GrantKey.forGrant"/>, that is an equal permission pattern and scope. IGrantStore
     /// addresses a grant by its key, so it could not revoke one such grant without the other. Merge
-    /// their conditions into one grant, or move one of them to another role. RoleBuilder.build and
-    /// InMemoryRoleStore.Add call it; a custom IRoleStore should call it on the roles it loads.
+    /// their conditions into one grant, or move one of them to another role. Also throws
+    /// ArgumentException when a grant, its permission pattern, or a segment of the pattern is null.
+    /// RoleBuilder.build and InMemoryRoleStore.Add call it; a custom IRoleStore should call it on
+    /// the roles it loads.
     let validate (role: Role) =
         if isNull (box role) then
             nullArg (nameof role)
 
         RoleId.validate (nameof role) role.Id
+
+        for grant in role.Grants do
+            if
+                isNull (box grant)
+                || isNull (box grant.Permission)
+                || isNull (box grant.Permission.Resource)
+                || isNull (box grant.Permission.Action)
+            then
+                invalidArg
+                    (nameof role)
+                    $"Role '{RoleId.value role.Id}' has a grant with no permission pattern, or with a null resource or action."
 
         let duplicate =
             role.Grants

@@ -223,7 +223,8 @@ public sealed class Authorizer
     /// absent from <paramref name="partialScope"/> count as satisfiable. It does not enumerate
     /// resources, so it can return <see langword="true"/> when <see cref="FilterAsync{T}"/> over
     /// the actual resources returns an empty list. ABAC conditions are not evaluated (the method
-    /// takes no attributes), so a grant with a condition counts as if the condition passed.
+    /// takes no attributes), so a grant with a condition counts as if the condition passed. Do not
+    /// use it as the only check before acting on a resource or returning one.
     /// </summary>
     public Task<bool> MayAnyAsync(
         PrincipalRef principal,

@@ -8,7 +8,8 @@ open Microsoft.Extensions.DependencyInjection
 /// The <see cref="IGrantPolicyChain"/> that AddAuthzn registers. It receives every
 /// registered <see cref="IGrantPolicy"/> from the container in registration order, calls them one
 /// at a time, and returns the first decision that is not Allow without calling the rest. With no
-/// policies registered it returns Allow.
+/// policies registered it returns Allow. Throws InvalidOperationException when a policy returns a
+/// null decision.
 type GrantPolicyChain(policies: IEnumerable<IGrantPolicy>) =
     let policyList = policies |> Seq.toArray
 
@@ -28,6 +29,11 @@ type GrantPolicyChain(policies: IEnumerable<IGrantPolicy>) =
 
                 while i < policyList.Length && continues result do
                     let! decision = policyList[i].EvaluateAsync(context, cancellationToken)
+
+                    // A null would match Allow, so a faulty policy would let the write through.
+                    if isNull (box decision) then
+                        invalidOp $"The grant policy '{policyList[i].GetType().FullName}' returned a null decision."
+
                     result <- decision
                     i <- i + 1
 

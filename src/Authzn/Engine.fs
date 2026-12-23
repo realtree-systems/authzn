@@ -416,7 +416,8 @@ module Engine =
     /// no resource is admitted, for example when such a key holds a marker that admits no value;
     /// <see cref="filterAsync"/> over the resources then returns an empty list. ABAC conditions are
     /// not evaluated, because the call has no resource attributes to pass them, so it can also
-    /// return true for a grant whose condition would fail.
+    /// return true for a grant whose condition would fail. Do not use it as the only check before
+    /// acting on a resource or returning one; use evaluateAsync or filterAsync for that.
     let mayAnyAsync
         (engine: AuthorizationEngine)
         (cancellationToken: CancellationToken)
@@ -462,6 +463,10 @@ module Engine =
     /// are dropped, clauses with an empty value set are dropped as unsatisfiable (yielding Nothing
     /// when none remain), and an empty clause makes the result Everything. Every ScopeValueSet in a
     /// Restricted result is non-empty.
+    ///
+    /// A key dropped for AnyValue no longer has to be present, so the result also admits a resource
+    /// with no value for that key, which <see cref="evaluateAsync"/> denies with ScopeMismatch.
+    /// Return AnyValue only for a key that every resource has, or add that check to the query.
     ///
     /// Throws <see cref="System.NotSupportedException"/> when a considered grant carries an ABAC
     /// condition, or when its scope holds a marker and the engine has no resolver, the resolver
@@ -521,6 +526,9 @@ module Engine =
                                 | None -> ValueTask<ScopeValueSet option>(None)
 
                             match valueSet with
+                            | Some values when isNull (box values) ->
+                                invalidOp
+                                    $"IScopeValueEnumerator returned a null value set for marker '{marker.Value}' under key '{key}'. Return None for a marker it cannot enumerate."
                             | Some AnyValue -> ()
                             | Some(Values s as values) ->
                                 if s |> Set.exists isNull then
