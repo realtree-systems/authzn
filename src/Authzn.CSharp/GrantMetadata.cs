@@ -29,7 +29,10 @@ public sealed record GrantMetadata
     /// <summary>When the grant was revoked. Non-null marks the grant inactive.</summary>
     public DateTimeOffset? RevokedAt { get; init; }
 
-    /// <summary>The principal who revoked the grant.</summary>
+    /// <summary>
+    /// The principal who revoked the grant. Non-null marks the grant inactive even when
+    /// <see cref="RevokedAt"/> is null, so clear both to reinstate it.
+    /// </summary>
     public PrincipalRef? RevokedBy { get; init; }
 
     /// <summary>Metadata with every member unset.</summary>

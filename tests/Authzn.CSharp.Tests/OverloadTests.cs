@@ -113,4 +113,21 @@ public class OverloadTests
 
         Assert.Throws<ArgumentException>(() => b.Build());
     }
+
+    [Fact]
+    public void A_null_condition_or_null_metadata_throws_instead_of_being_dropped()
+    {
+        var b = new RoleBuilder("r", "R");
+        var scope = new Dictionary<string, ScopeValue> { ["tenant"] = new ScopeValue.Literal("acme") };
+
+        Assert.Throws<ArgumentNullException>("condition", () => b.GrantIf("a:approve", null!, scope));
+        Assert.Throws<ArgumentNullException>("condition", () => b.GrantIf("a:approve", null!));
+        Assert.Throws<ArgumentNullException>("metadata", () => b.GrantEverywhere("a:approve", null!));
+        Assert.Throws<ArgumentNullException>("metadata", () => b.Grant("a:approve", (GrantMetadata)null!, scope));
+        Assert.Empty(b.Build().Grants);
+
+        // The condition stays optional on the metadata overload.
+        b.Grant("a:approve", GrantMetadata.Empty, scope, condition: null);
+        Assert.False(Assert.Single(b.Build().Grants).HasCondition);
+    }
 }

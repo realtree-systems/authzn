@@ -223,7 +223,8 @@ public sealed class Authorizer
     /// absent from <paramref name="partialScope"/> count as satisfiable. It does not enumerate
     /// resources, so it can return <see langword="true"/> when <see cref="FilterAsync{T}"/> over
     /// the actual resources returns an empty list. ABAC conditions are not evaluated (the method
-    /// takes no attributes), so a grant with a condition counts as if the condition passed.
+    /// takes no attributes), so a grant with a condition counts as if the condition passed. Do not
+    /// use it as the only check before acting on a resource or returning one.
     /// </summary>
     public Task<bool> MayAnyAsync(
         PrincipalRef principal,
@@ -317,8 +318,9 @@ public sealed class Authorizer
     /// <summary>
     /// Clears <see cref="GrantMetadata.RevokedAt"/> and <see cref="GrantMetadata.RevokedBy"/> on the
     /// grant of <paramref name="role"/> whose key is <paramref name="grant"/> in the in-memory role
-    /// store, so it is active again unless its <see cref="GrantMetadata.ExpiresAt"/> has passed. An
-    /// unknown role or key changes nothing. Throws <see cref="InvalidOperationException"/> when the
+    /// store, so it is active again unless its <see cref="GrantMetadata.ExpiresAt"/> has passed. A
+    /// revocation is cleared even when the current version of the role does not hold the grant.
+    /// Otherwise an unknown role or key changes nothing. Throws <see cref="InvalidOperationException"/> when the
     /// authorizer uses a custom role store.
     /// </summary>
     public void ReinstateGrant(RoleRef role, GrantRef grant) => _host.ReinstateGrant(role.ToFs(), grant.ToFs());

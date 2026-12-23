@@ -40,7 +40,8 @@ public abstract class AssignmentStore : Fs.IAssignmentStore
     /// <summary>
     /// Returns all role assignments for <paramref name="principal"/>. The list may include revoked
     /// or expired assignments, which the engine filters out with
-    /// <see cref="Assignment.IsActiveAt"/>. The engine checks the active assignments in the order
+    /// <see cref="Assignment.IsActiveAt"/>; call <see cref="Assignment.AsRevoked"/> on the assignment
+    /// of a revoked row, which would otherwise be active. The engine checks the active assignments in the order
     /// returned, so the order decides which role an allowed decision from
     /// <see cref="Authorizer.AuthorizeAsync(AuthorizationRequest, CancellationToken)"/> names when
     /// more than one role allows the request. <paramref name="cancellationToken"/> is the token the caller passed to

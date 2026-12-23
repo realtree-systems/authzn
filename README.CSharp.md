@@ -121,7 +121,7 @@ auth.Revoke("gail", "auditor");                           // revokes every assig
 
 ### Grant metadata and expiry
 
-`Grant(permission, metadata, scope, condition)` and `GrantEverywhere(permission, metadata)` attach a `GrantMetadata`: who added the grant and why, who consented, and when it ends. A grant whose `ExpiresAt` has passed, or whose `RevokedAt` is set, does not apply; a request that only such a grant would allow is denied with `GrantNotActive` (see [Deny reasons](#deny-reasons)).
+`Grant(permission, metadata, scope, condition)` and `GrantEverywhere(permission, metadata)` attach a `GrantMetadata`: who added the grant and why, who consented, and when it ends. A grant whose `ExpiresAt` has passed, or whose `RevokedAt` or `RevokedBy` is set, does not apply; a request that only such a grant would allow is denied with `GrantNotActive` (see [Deny reasons](#deny-reasons)).
 
 ```csharp
 var auth = new AuthorizationBuilder()
@@ -134,7 +134,7 @@ var auth = new AuthorizationBuilder()
 
 ### Revoking one grant
 
-`Authorizer.RevokeGrant(role, grant, revokedBy)` revokes one grant of a role in the in-memory role store, without removing the role. A grant is named by its `PermissionGrant.Key`, a `GrantRef` computed from its permission pattern and scope. The grant's `RevokedAt` becomes the authorizer's current time and its `RevokedBy` the given principal, so a request that only this grant would allow is denied with `GrantNotActive`. A grant that is already revoked keeps its first revocation, and an unknown role or key changes nothing. `ReinstateGrant(role, grant)` clears the revocation. Both throw `InvalidOperationException` when the authorizer uses a custom `RoleStore`; such a store revokes a grant by returning it with `GrantMetadata.RevokedAt` set.
+`Authorizer.RevokeGrant(role, grant, revokedBy)` revokes one grant of a role in the in-memory role store, without removing the role. A grant is named by its `PermissionGrant.Key`, a `GrantRef` computed from its permission pattern and scope. The grant's `RevokedAt` becomes the authorizer's current time and its `RevokedBy` the given principal, so a request that only this grant would allow is denied with `GrantNotActive`. A grant that is already revoked keeps its first revocation, and revoking an unknown role or key changes nothing. `ReinstateGrant(role, grant)` clears the revocation, even when the current version of the role does not hold the grant. Both throw `InvalidOperationException` when the authorizer uses a custom `RoleStore`; such a store revokes a grant by returning it with `GrantMetadata.RevokedAt` set, and reinstates it by clearing both `RevokedAt` and `RevokedBy`. A revoked grant stays revoked when `AddRole` replaces the role, even after a version of the role without that grant, until `ReinstateGrant` is called.
 
 ```csharp
 var ops = Role.Define("ops", "Operations", r => r
@@ -213,7 +213,7 @@ await auth.AuthorizeAsync("jake", "profile:edit",
 
 ## Querying visible resources
 
-`AuthorizeAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list or search endpoint asks. Three methods answer it with the same permission and scope matching as `AuthorizeAsync`. `FilterAsync` returns exactly the resources `AuthorizeAsync` would allow. `MayAnyAsync` does not evaluate ABAC conditions, and `VisibleScopeAsync` throws `NotSupportedException` when a contributing grant carries an ABAC condition so it never produces an unsound query predicate.
+`AuthorizeAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list or search endpoint asks. Three methods answer it with the same permission and scope matching as `AuthorizeAsync`. `FilterAsync` returns exactly the resources `AuthorizeAsync` would allow. `MayAnyAsync` does not evaluate ABAC conditions, and `VisibleScopeAsync` throws `NotSupportedException` when a contributing grant carries an ABAC condition, which a query predicate cannot express.
 
 ### `FilterAsync` — which of these?
 
@@ -239,7 +239,7 @@ bool canList = await auth.MayAnyAsync("alice", "organizations:read",
     new Dictionary<string, string> { ["tenant"] = "acme" });
 ```
 
-`MayAnyAsync` is structural — it tests whether a grant *could* apply, not whether the concrete set is non-empty (an org-admin who is a member of no orgs still "may list"; `FilterAsync` then returns an empty list). It does not evaluate ABAC conditions.
+`MayAnyAsync` is structural — it tests whether a grant *could* apply, not whether the concrete set is non-empty (an org-admin who is a member of no orgs still "may list"; `FilterAsync` then returns an empty list). It does not evaluate ABAC conditions. **Do not use it as the only check** before acting on a resource or returning one: it returns `true` even for a grant whose condition always fails. Use `AuthorizeAsync` or `FilterAsync` for that.
 
 ### `VisibleScopeAsync` — the pushable predicate
 
@@ -268,7 +268,7 @@ switch (constraint)
 
 Each clause is narrowed to the `partialScope` you pass, and any clause with an empty value set is dropped as unsatisfiable (returning `Nothing` when none remain), so every `ScopeValueSet.Of` in `Restricted` is guaranteed non-empty. A grant with an ABAC condition cannot be pushed into a query predicate soundly, so `VisibleScopeAsync` throws `NotSupportedException` when a contributing grant has a condition; use `FilterAsync` for such collections.
 
-`VisibleScopeAsync` builds each clause by **enumerating** the grant's scope markers (`hierarchy` → the principal's subtree ids, `principal` → the principal's own value), so override `EnumerateScopeAsync` on your `ScopeValueResolver` for the markers you understand, and make `AdmitsAsync` accept the same values. Return `ScopeValueSet.Anything` for a marker that admits every value; `VisibleScopeAsync` then leaves that key out of the clause (unless `partialScope` constrains it), and a clause with no keys left makes the result `Everything`. In this resolver, `TryGetPrincipalValue` and `OrgSubtreeAsync` stand for your own lookups: the first answers from memory, the second queries a database.
+`VisibleScopeAsync` builds each clause by **enumerating** the grant's scope markers (`hierarchy` → the principal's subtree ids, `principal` → the principal's own value), so override `EnumerateScopeAsync` on your `ScopeValueResolver` for the markers you understand, and make `AdmitsAsync` accept the same values. Return `ScopeValueSet.Anything` for a marker that admits every value; `VisibleScopeAsync` then leaves that key out of the clause (unless `partialScope` constrains it), and a clause with no keys left makes the result `Everything`. A key left out for `Anything` no longer has to be present, so the constraint also matches a resource with no value for that key, which `AuthorizeAsync` denies with `ScopeMismatch`. Return `Anything` only for a key that every resource has, or add a not-null check to your query. In this resolver, `TryGetPrincipalValue` and `OrgSubtreeAsync` stand for your own lookups: the first answers from memory, the second queries a database.
 
 ```csharp
 public sealed class OrgResolver : ScopeValueResolver
@@ -394,7 +394,7 @@ app.MapGet("/invoices/{id}", (string id, HttpContext http, InvoiceService invoic
 
 ## Custom persistence
 
-Derive from `RoleStore` and `AssignmentStore` - they return nullable types and `IReadOnlyList<T>`, never F# options or lists. The engine calls them for every request, possibly on several threads at once, and does not cache the results, so the overrides must be safe for concurrent calls. `GetAssignmentsForPrincipalAsync` may return revoked or expired assignments; the engine skips them. Its order decides which role an `Allowed` decision names when more than one role allows the request. `GetRoleAsync` returns `null` for an unknown role, and the engine skips that assignment. Both receive the `CancellationToken` passed to the `Authorizer` method; pass it on to your database calls.
+Derive from `RoleStore` and `AssignmentStore` - they return nullable types and `IReadOnlyList<T>`, never F# options or lists. The engine calls them for every request, possibly on several threads at once, and does not cache the results, so the overrides must be safe for concurrent calls. `GetAssignmentsForPrincipalAsync` may return revoked or expired assignments; the engine skips them. `Assignment.Create` and `ForWindow` always return an unrevoked assignment, so call `AsRevoked()` on it when the stored row is revoked. The order of the returned assignments decides which role an `Allowed` decision names when more than one role allows the request. `GetRoleAsync` returns `null` for an unknown role, and the engine skips that assignment. Both receive the `CancellationToken` passed to the `Authorizer` method; pass it on to your database calls.
 
 A store replaces the builder's in-memory store: combining `UseRoleStore` with `AddRole`, or `UseAssignmentStore` with `Assign`, `AssignForWindow` or `Revoke`, throws `InvalidOperationException` at `Build()`.
 
@@ -423,7 +423,8 @@ public sealed class DbRoleStore(IDbContextFactory<MyDbContext> contexts) : RoleS
         {
             foreach (var g in entity.Grants)
             {
-                // Permissions, scope values and grant metadata round-trip cleanly from storage.
+                // Permissions, scope values and this metadata round-trip through storage. A condition
+                // does not, so ToRow below refuses to save a grant that has one.
                 var scope = g.Scope.ToDictionary(kv => kv.Key, kv => ScopeValue.Parse(kv.Value));
                 var metadata = new GrantMetadata
                 {
@@ -431,16 +432,46 @@ public sealed class DbRoleStore(IDbContextFactory<MyDbContext> contexts) : RoleS
                     Reason = g.Reason,
                     ExpiresAt = g.ExpiresAt,
                     RevokedAt = g.RevokedAt,
-                    RevokedBy = g.RevokedBy is { Length: > 0 } by ? new PrincipalRef(by) : null,
+                    // The cast matters: a bare null would convert to PrincipalRef and throw.
+                    RevokedBy = g.RevokedBy is { } by ? new PrincipalRef(by) : (PrincipalRef?)null,
                 };
 
-                if (scope.Count == 0)
-                    role.GrantEverywhere(g.Permission, metadata); // an unconfined grant must be asked for by name
+                // Only a row saved as unconfined is loaded as unconfined. Grant throws for an empty
+                // scope, so a row that lost its scope is not granted everywhere.
+                if (g.Everywhere && scope.Count > 0)
+                    throw new InvalidOperationException($"The grant of '{g.Permission}' is marked unconfined but has a scope.");
+
+                if (g.Everywhere)
+                    role.GrantEverywhere(g.Permission, metadata);
                 else
                     role.Grant(g.Permission, metadata, scope);
             }
         });
     }
+}
+```
+
+A condition is code, so it cannot be saved. Refuse to save a grant that has one: loaded without it, the grant would apply to every request in its scope, and a grant confined by its condition alone would apply everywhere. Record whether the grant is unconfined in a column of its own, so an empty scope is never read as "everywhere". If your table has no such column yet, set it only on the rows you have checked are meant to be unconfined; a row with an empty scope and no mark makes the role fail to load:
+
+```csharp
+public static GrantRow ToRow(PermissionGrant grant)
+{
+    if (grant.HasCondition)
+    {
+        throw new ArgumentException($"The grant of '{grant.Permission}' has a condition, which cannot be saved.", nameof(grant));
+    }
+
+    return new GrantRow
+    {
+        Permission = grant.Permission.ToString(),
+        Scope = grant.Scope.ToDictionary(kv => kv.Key, kv => kv.Value.ToString()),
+        Everywhere = grant.Scope.Count == 0,
+        Source = grant.Metadata.Source,
+        Reason = grant.Metadata.Reason,
+        ExpiresAt = grant.Metadata.ExpiresAt,
+        RevokedAt = grant.Metadata.RevokedAt,
+        RevokedBy = grant.Metadata.RevokedBy?.Value,
+    };
 }
 ```
 
@@ -480,7 +511,7 @@ public sealed class SandboxPolicy : GrantPolicy
 // services.AddGrantPolicy<SandboxPolicy>();
 ```
 
-Your grant-write code builds the role as it will be written, runs the chain on each of its grants, and enforces the decision. A caller with no consent step treats `RequireConsent` as `Reject`. Here `IRoleRepository` stands for your own persistence, and `GrantPolicyChain` comes from the container:
+Your grant-write code builds the role as it will be written, runs the chain on each of its grants, and enforces the decision. A caller with no consent step treats `RequireConsent` as `Reject`. Here `IRoleRepository` stands for your own persistence, which must refuse a grant with a condition as `ToRow` does under [Custom persistence](#custom-persistence), and `GrantPolicyChain` comes from the container:
 
 ```csharp
 public sealed class RoleWriter(GrantPolicyChain policies, IRoleRepository roles)

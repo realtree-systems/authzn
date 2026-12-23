@@ -26,7 +26,7 @@ An actor in the system, represented by a `PrincipalId`. Principals can be users,
 
 ### Role
 
-A reusable definition of authority: a named list of permission grants. A role has no time bounds or revocation of its own; those are set on assignments (`NotBefore`, `NotAfter`, `Revoked`) and on individual grants through their metadata (`ExpiresAt`, `RevokedAt`; see [Grant Metadata, Revocation, and Policies](#grant-metadata-revocation-and-policies)).
+A reusable definition of authority: a named list of permission grants. A role has no time bounds or revocation of its own; those are set on assignments (`NotBefore`, `NotAfter`, `Revoked`) and on individual grants through their metadata (`ExpiresAt`, `RevokedAt`, `RevokedBy`; see [Grant Metadata, Revocation, and Policies](#grant-metadata-revocation-and-policies)).
 
 ### Permission
 
@@ -457,7 +457,7 @@ host.Revoke(PrincipalId "user:25", RoleId "role:editor")
 
 ## Querying Visible Resources
 
-`Engine.evaluateAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list, search, or export endpoint asks. Three functions answer it. They match permissions and scopes as evaluation does and consider only active assignments and active grants. `filterAsync` also evaluates ABAC conditions, so it returns exactly the candidates `evaluateAsync` would allow. `mayAnyAsync` has no per-resource attributes, so it ignores conditions; `visibleScopeAsync` raises `NotSupportedException` when a contributing grant has an ABAC condition, so it never returns an unsound query predicate.
+`Engine.evaluateAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list, search, or export endpoint asks. Three functions answer it. They match permissions and scopes as evaluation does and consider only active assignments and active grants. `filterAsync` also evaluates ABAC conditions, so it returns exactly the candidates `evaluateAsync` would allow. `mayAnyAsync` has no per-resource attributes, so it ignores conditions; `visibleScopeAsync` raises `NotSupportedException` when a contributing grant has an ABAC condition, which a query predicate cannot express.
 
 ### `filterAsync` — which of these?
 
@@ -492,7 +492,7 @@ let! canList =
         (Map.ofList [ "tenant", "acme" ])
 ```
 
-`mayAnyAsync` is structural: it tests whether a grant *could* apply, not whether the concrete set is non-empty (an org-admin who is a member of no orgs still "may list" — `filterAsync` then returns `[]`). It does not evaluate ABAC conditions, since no per-resource attributes exist yet.
+`mayAnyAsync` is structural: it tests whether a grant *could* apply, not whether the concrete set is non-empty (an org-admin who is a member of no orgs still "may list" — `filterAsync` then returns `[]`). It does not evaluate ABAC conditions, since no per-resource attributes exist yet. **Do not use it as the only check** before acting on a resource or returning one: it returns true even for a grant whose condition always fails. Use `evaluateAsync` or `filterAsync` for that.
 
 ### `visibleScopeAsync` — the pushable predicate
 
@@ -518,6 +518,8 @@ match constraint' with
 ```
 
 Each clause is narrowed to `partialScope`'s values, and any clause with an empty value set is dropped as unsatisfiable (returning `Nothing` when none remain), so every `Values` set in `Restricted` is guaranteed non-empty. A grant with an ABAC condition cannot be pushed into a query predicate soundly, so `visibleScopeAsync` raises `NotSupportedException` when a contributing grant carries a condition; use `filterAsync` for such collections.
+
+An `AnyValue` marker is left out of its clause unless `partialScope` constrains its key, so the predicate also matches a resource with no value for that key, which `evaluateAsync` denies with `ScopeMismatch`. Return `AnyValue` only for a key that every resource has, or add a not-null check to your query.
 
 `visibleScopeAsync` turns each contributing grant into a clause by **enumerating** its scope markers — `hierarchy` becomes the principal's subtree ids, `principal` becomes the principal's own value — so the resolver must produce those sets, not merely test one value. Implement `IScopeValueEnumerator` alongside `IScopeValueResolver`:
 
@@ -594,10 +596,10 @@ type GrantMetadata =
       ConsentedAt: DateTimeOffset option
       ExpiresAt: DateTimeOffset option   // per-grant time bound; engine treats expired grants as inactive
       RevokedAt: DateTimeOffset option   // non-None marks the grant inactive
-      RevokedBy: PrincipalId option }
+      RevokedBy: PrincipalId option }    // non-None also marks it inactive, even without RevokedAt
 ```
 
-`GrantMetadata.empty` for callers that don't need it. `GrantMetadata.isActiveAt now metadata` returns false when `RevokedAt` is set or `now >= ExpiresAt`; the engine passes the current time from its `TimeProvider`. Every `Engine` function skips an inactive grant, as if it were absent. When no grant allows a request and no grant failed only on its condition, an inactive grant that covers the permission and matches the scope makes the deny reason `DenyReason.GrantNotActive`.
+`GrantMetadata.empty` for callers that don't need it. `GrantMetadata.isActiveAt now metadata` returns false when `RevokedAt` or `RevokedBy` is set or `now >= ExpiresAt`, so clear both `RevokedAt` and `RevokedBy` to reinstate a grant; the engine passes the current time from its `TimeProvider`. Every `Engine` function skips an inactive grant, as if it were absent. When no grant allows a request and no grant failed only on its condition, an inactive grant that covers the permission and matches the scope makes the deny reason `DenyReason.GrantNotActive`.
 
 Attach metadata with `RoleBuilder.grantWith` (or `grantEverywhereWith` for an unscoped grant):
 
@@ -637,7 +639,7 @@ host.ReinstateGrant(role.Id, key)
 
 `RevokeGrant` and `ReinstateGrant` throw `InvalidOperationException` when the host uses a custom `IRoleStore`.
 
-`InMemoryGrantStore` wraps an `InMemoryRoleStore`: `RevokeGrantAsync` and `ReinstateGrantAsync` replace the role in that store with a copy whose matching grant has `RevokedAt` and `RevokedBy` set or cleared, under the store's write lock, so they are safe to call while requests are evaluated. Revoking a grant that is already revoked keeps the first `RevokedAt` and `RevokedBy`, and an unknown role or key changes nothing. The engine reads revocation only from the grants its `IRoleStore` returns, so a custom `IGrantStore` must write the metadata into the role definitions your `IRoleStore` reads.
+`InMemoryGrantStore` wraps an `InMemoryRoleStore`: `RevokeGrantAsync` and `ReinstateGrantAsync` replace the role in that store with a copy whose matching grant has `RevokedAt` and `RevokedBy` set or cleared, under the store's write lock, so they are safe to call while requests are evaluated. Revoking a grant that is already revoked keeps the first `RevokedAt` and `RevokedBy`, and revoking an unknown role or key changes nothing. Reinstating clears the revocation even when the current version of the role does not hold the grant. The engine reads revocation only from the grants its `IRoleStore` returns, so a custom `IGrantStore` must write the metadata into the role definitions your `IRoleStore` reads.
 
 ### Write-Time Policy
 
@@ -797,7 +799,8 @@ type DbRoleStore(contextFactory: IDbContextFactory<AuthorizationDbContext>) =
                         entity.Grants
                         |> Seq.fold
                             (fun state g ->
-                                // Patterns, scope values and grant metadata round-trip cleanly from storage.
+                                // Patterns, scope values and this metadata round-trip through storage. A
+                                // condition does not, so toRow below refuses to save a grant that has one.
                                 let scope = deserializeScope g.ScopeJson |> ScopeValue.parseScope
                                 let metadata =
                                     { GrantMetadata.empty with
@@ -807,7 +810,12 @@ type DbRoleStore(contextFactory: IDbContextFactory<AuthorizationDbContext>) =
                                         RevokedAt = Option.ofNullable g.RevokedAt
                                         RevokedBy = Option.ofObj g.RevokedBy |> Option.map PrincipalId.create }
 
-                                if Map.isEmpty scope then
+                                // Only a row saved as unconfined is loaded as unconfined. grantWith throws
+                                // for an empty scope, so a row that lost its scope is not granted everywhere.
+                                if g.Everywhere && not (Map.isEmpty scope) then
+                                    invalidOp $"The grant of '{g.Permission}' is marked unconfined but has a scope."
+
+                                if g.Everywhere then
                                     RoleBuilder.grantEverywhereWith g.Permission metadata state
                                 else
                                     RoleBuilder.grantWith g.Permission (Some scope) None metadata state)
@@ -816,6 +824,24 @@ type DbRoleStore(contextFactory: IDbContextFactory<AuthorizationDbContext>) =
                     // RoleBuilder.build validates that no two grants share a permission pattern and scope.
                     return Some(RoleBuilder.build builder)
             }
+```
+
+A condition is code, so it cannot be saved. Refuse to save a grant that has one: loaded without it, the grant would apply to every request in its scope, and a grant confined by its condition alone would apply everywhere. Record whether the grant is unconfined in a column of its own, so an empty scope is never read as "everywhere". If your table has no such column yet, set it only on the rows you have checked are meant to be unconfined; a row with an empty scope and no mark makes the role fail to load:
+
+```fsharp
+let toRow (grant: PermissionGrant) =
+    if grant.Condition.IsSome then
+        invalidArg (nameof grant) $"The grant of '{grant.Permission}' has a condition, which cannot be saved."
+
+    GrantRow(
+        Permission = PermissionPattern.format grant.Permission,
+        ScopeJson = serializeScope (ScopeValue.formatScope grant.Scope),
+        Everywhere = Map.isEmpty grant.Scope,
+        Source = Option.toObj grant.Metadata.Source,
+        Reason = Option.toObj grant.Metadata.Reason,
+        ExpiresAt = Option.toNullable grant.Metadata.ExpiresAt,
+        RevokedAt = Option.toNullable grant.Metadata.RevokedAt,
+        RevokedBy = (grant.Metadata.RevokedBy |> Option.map PrincipalId.value |> Option.toObj))
 ```
 
 ### Registration with Custom Stores
@@ -876,7 +902,7 @@ host.AddAssignment(Assignment.create (PrincipalId "user:new") (RoleId "role:anal
 host.Revoke(PrincipalId "user:old", RoleId "role:analyst")
 ```
 
-`AddRole` replaces any role with the same id (preserving active `RevokeGrant` revocations on grants that share a `GrantKey` until `ReinstateGrant` clears them) and throws `ArgumentException` for a role with two grants of the same permission pattern and scope; `AddAssignment` appends after the principal's existing assignments; `Revoke` marks every assignment of the role to the principal revoked. `AddRole` works only with `InMemoryRoleStore`, and `AddAssignment` and `Revoke` only with `InMemoryAssignmentStore`; they throw `InvalidOperationException` when custom stores are used.
+`AddRole` replaces any role with the same id (a revoked grant, whether revoked with `RevokeGrant` or by its metadata, stays revoked in every later version of the role that holds a grant with the same `GrantKey`, even after a version without it, until `ReinstateGrant` clears the revocation) and throws `ArgumentException` for a role with two grants of the same permission pattern and scope; `AddAssignment` appends after the principal's existing assignments; `Revoke` marks every assignment of the role to the principal revoked. `AddRole` works only with `InMemoryRoleStore`, and `AddAssignment` and `Revoke` only with `InMemoryAssignmentStore`; they throw `InvalidOperationException` when custom stores are used.
 
 The in-memory stores are safe for concurrent use: these methods can run while other threads evaluate requests. Each store replaces an immutable snapshot under a lock, and each read sees one snapshot.
 

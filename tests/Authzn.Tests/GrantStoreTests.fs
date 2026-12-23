@@ -297,3 +297,97 @@ let ``AddRole preserves per-grant revocations on matching GrantKeys until Reinst
 
         Assert.True(readAfterReinstate.IsAllowed)
     }
+
+/// A host whose role "ops" holds docs:read and docs:edit, and the two roles used to replace it.
+let private hostWithTwoGrants () =
+    let withEdit () =
+        RoleBuilder.create "ops" "Ops"
+        |> RoleBuilder.grantEverywhere "docs:read"
+        |> RoleBuilder.grantEverywhere "docs:edit"
+        |> RoleBuilder.build
+
+    let withoutEdit =
+        RoleBuilder.create "ops" "Ops"
+        |> RoleBuilder.grantEverywhere "docs:read"
+        |> RoleBuilder.build
+
+    let host =
+        AuthorizationConfig.defaultConfig
+        |> AuthorizationConfig.addRole (withEdit ())
+        |> AuthorizationConfig.assign "user-1" "ops"
+        |> AuthorizationHost.build
+
+    host, withEdit (), withoutEdit, GrantKey.forGrant (withEdit ()).Grants[1]
+
+let private mayEdit (host: AuthorizationHost) =
+    AuthorizationRequest.create testPrincipal (PermissionId.parse "docs:edit")
+    |> Engine.evaluateAsync host.Engine CancellationToken.None
+
+[<Fact>]
+let ``a revocation survives a version of the role without the grant`` () =
+    task {
+        let host, withEdit, withoutEdit, editKey = hostWithTwoGrants ()
+        host.RevokeGrant(RoleId "ops", editKey, PrincipalId "security")
+
+        host.AddRole withoutEdit
+        host.AddRole withoutEdit
+        host.AddRole withEdit
+        let! readded = mayEdit host
+        Assert.Equal(Denied DenyReason.GrantNotActive, readded)
+
+        host.ReinstateGrant(RoleId "ops", editKey)
+        host.AddRole withoutEdit
+        host.AddRole withEdit
+        let! reinstated = mayEdit host
+        Assert.True reinstated.IsAllowed
+    }
+
+[<Fact>]
+let ``a grant can be reinstated while the role does not hold it`` () =
+    task {
+        let host, withEdit, withoutEdit, editKey = hostWithTwoGrants ()
+        host.RevokeGrant(RoleId "ops", editKey, PrincipalId "security")
+        host.AddRole withoutEdit
+        host.ReinstateGrant(RoleId "ops", editKey)
+        host.AddRole withEdit
+
+        let! decision = mayEdit host
+        Assert.True decision.IsAllowed
+    }
+
+[<Fact>]
+let ``a revocation does not carry over to another role with an equal grant`` () =
+    task {
+        let host, withEdit, _, editKey = hostWithTwoGrants ()
+        host.RevokeGrant(RoleId "ops", editKey, PrincipalId "security")
+        host.AddRole { withEdit with Id = RoleId "other" }
+        host.AddAssignment(Assignment.create testPrincipal (RoleId "other"))
+
+        let! decision = mayEdit host
+        Assert.True decision.IsAllowed
+    }
+
+[<Fact>]
+let ``revoking a grant that has only RevokedBy keeps the first revoker`` () =
+    task {
+        let role = makeRole ()
+        let first = Some(PrincipalId "first")
+        let grant = { role.Grants.Head with Metadata = { GrantMetadata.empty with RevokedBy = first } }
+        let store = InMemoryRoleStore()
+        store.Add { role with Grants = [ grant ] }
+
+        do!
+            (InMemoryGrantStore store :> IGrantStore)
+                .RevokeGrantAsync(role.Id, grantKey role, PrincipalId "second", DateTimeOffset.UnixEpoch, CancellationToken.None)
+
+        let! stored = (store :> IRoleStore).GetRoleAsync(role.Id, CancellationToken.None)
+        Assert.Equal(first, stored.Value.Grants.Head.Metadata.RevokedBy)
+    }
+
+[<Fact>]
+let ``a role with a grant that has null metadata is rejected`` () =
+    let role = makeRole ()
+    let grant = { role.Grants.Head with Metadata = Unchecked.defaultof<GrantMetadata> }
+
+    Assert.Throws<ArgumentException>(fun () -> InMemoryRoleStore().Add { role with Grants = [ grant ] })
+    |> ignore

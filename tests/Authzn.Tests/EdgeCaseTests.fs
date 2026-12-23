@@ -2,6 +2,7 @@ module RealTree.Authzn.Tests.EdgeCaseTests
 
 open System
 open System.Threading
+open System.Threading.Tasks
 open Xunit
 open RealTree.Authzn
 open RealTree.Authzn.Tests.Helpers
@@ -457,4 +458,105 @@ let ``scope matching checks literals before invoking marker resolver`` () =
 
         Assert.Equal(Denied DenyReason.ScopeMismatch, decision)
         Assert.Equal(0, resolverCalls)
+    }
+
+let private patternGrant pattern scope =
+    { Permission = pattern
+      Scope = scope
+      Condition = None
+      Metadata = GrantMetadata.empty }
+
+let private nullSegmentPatterns: PermissionPattern list =
+    [ { Resource = Unchecked.defaultof<_>
+        Action = Unchecked.defaultof<_> }
+      { Resource = Unchecked.defaultof<_>
+        Action = Segment.Any }
+      { Resource = Segment.Any
+        Action = Unchecked.defaultof<_> } ]
+
+[<Fact>]
+let ``a null pattern segment covers nothing and is not a wildcard`` () =
+    task {
+        let permission = PermissionId.parse "payroll:delete"
+
+        for pattern in nullSegmentPatterns do
+            Assert.False(PermissionPattern.covers permission pattern)
+
+            let role =
+                { Id = RoleId "broken"
+                  Name = "Broken"
+                  Grants = [ patternGrant pattern Map.empty ] }
+
+            Assert.Throws<ArgumentException>(fun () -> Role.validate role) |> ignore
+
+            // A custom store that does not call Role.validate.
+            let roles =
+                { new IRoleStore with
+                    member _.GetRoleAsync(_, _) = Task.FromResult(Some role) }
+
+            let assignments = InMemoryAssignmentStore()
+            assignments.Add(Assignment.create testPrincipal role.Id)
+
+            let! decision =
+                AuthorizationRequest.create testPrincipal permission
+                |> Engine.evaluateAsync (AuthorizationEngine.create roles assignments) CancellationToken.None
+
+            Assert.Equal(Denied DenyReason.NoMatchingPermission, decision)
+    }
+
+[<Fact>]
+let ``visibleScopeAsync throws when the enumerator returns Some null`` () =
+    task {
+        let resolver =
+            { new IScopeValueResolver with
+                member _.AdmitsAsync(_, _, _, _, _) = ValueTask<bool>(true)
+              interface IScopeValueEnumerator with
+                  member _.EnumerateScopeAsync(_, _, _, _) =
+                      ValueTask<ScopeValueSet option>(Some Unchecked.defaultof<ScopeValueSet>) }
+
+        let role =
+            { Id = RoleId "org-reader"
+              Name = "Org reader"
+              Grants =
+                [ patternGrant (PermissionPattern.parse "orgs:read") (Map.ofList [ ("org", ScopeValue.hierarchy) ]) ] }
+
+        let engine =
+            buildEngineWithResolver [ role ] [ Assignment.create testPrincipal role.Id ] resolver
+
+        let! _ =
+            Assert.ThrowsAsync<InvalidOperationException>(fun () ->
+                Engine.visibleScopeAsync
+                    engine
+                    CancellationToken.None
+                    testPrincipal
+                    (PermissionId.parse "orgs:read")
+                    Map.empty
+                :> Task)
+
+        ()
+    }
+
+[<Fact>]
+let ``the policy chain throws on a null decision instead of skipping the policy`` () =
+    task {
+        let policy decision =
+            { new IGrantPolicy with
+                member _.EvaluateAsync(_, _) = Task.FromResult<GrantPolicyDecision> decision }
+
+        let broken = policy Unchecked.defaultof<GrantPolicyDecision>
+
+        let context =
+            { Principal = testPrincipal
+              Role = RoleId "r"
+              Grant = patternGrant PermissionPattern.everything Map.empty
+              Properties = Map.empty }
+
+        for policies in [ [ broken ]; [ broken; policy GrantPolicyDecision.Allow ] ] do
+            let chain = GrantPolicyChain(policies) :> IGrantPolicyChain
+
+            let! _ =
+                Assert.ThrowsAsync<InvalidOperationException>(fun () ->
+                    chain.EvaluateAsync(context, CancellationToken.None) :> Task)
+
+            ()
     }
