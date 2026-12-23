@@ -285,8 +285,9 @@ type AuthorizationHost internal (engine: AuthorizationEngine) =
         | _ -> invalidOp "RevokeGrant is only supported with InMemoryRoleStore"
 
     /// Clears RevokedAt and RevokedBy on the grant of the role whose key is <c>grantKey</c> in the
-    /// in-memory role store, so it is active again unless its ExpiresAt has passed. An unknown role
-    /// or key changes nothing. Throws InvalidOperationException if not using InMemoryRoleStore.
+    /// in-memory role store, so it is active again unless its ExpiresAt has passed. A
+    /// revocation is cleared even when the current version of the role does not hold the grant.
+    /// Otherwise an unknown role or key changes nothing. Throws InvalidOperationException if not using InMemoryRoleStore.
     member _.ReinstateGrant(role: RoleId, grantKey: GrantKey) =
         match engine.RoleStore with
         | :? InMemoryRoleStore as store -> InMemoryGrantStore(store).Reinstate(role, grantKey)

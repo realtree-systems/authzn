@@ -318,8 +318,9 @@ public sealed class Authorizer
     /// <summary>
     /// Clears <see cref="GrantMetadata.RevokedAt"/> and <see cref="GrantMetadata.RevokedBy"/> on the
     /// grant of <paramref name="role"/> whose key is <paramref name="grant"/> in the in-memory role
-    /// store, so it is active again unless its <see cref="GrantMetadata.ExpiresAt"/> has passed. An
-    /// unknown role or key changes nothing. Throws <see cref="InvalidOperationException"/> when the
+    /// store, so it is active again unless its <see cref="GrantMetadata.ExpiresAt"/> has passed. A
+    /// revocation is cleared even when the current version of the role does not hold the grant.
+    /// Otherwise an unknown role or key changes nothing. Throws <see cref="InvalidOperationException"/> when the
     /// authorizer uses a custom role store.
     /// </summary>
     public void ReinstateGrant(RoleRef role, GrantRef grant) => _host.ReinstateGrant(role.ToFs(), grant.ToFs());

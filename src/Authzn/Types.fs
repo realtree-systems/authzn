@@ -812,7 +812,7 @@ module Role =
     /// <see cref="GrantKey.forGrant"/>, that is an equal permission pattern and scope. IGrantStore
     /// addresses a grant by its key, so it could not revoke one such grant without the other. Merge
     /// their conditions into one grant, or move one of them to another role. Also throws
-    /// ArgumentException when a grant, its permission pattern, or a segment of the pattern is null.
+    /// ArgumentException when a grant, its metadata, its permission pattern, or a segment of the pattern is null.
     /// RoleBuilder.build and InMemoryRoleStore.Add call it; a custom IRoleStore should call it on
     /// the roles it loads.
     let validate (role: Role) =
@@ -827,10 +827,11 @@ module Role =
                 || isNull (box grant.Permission)
                 || isNull (box grant.Permission.Resource)
                 || isNull (box grant.Permission.Action)
+                || isNull (box grant.Metadata)
             then
                 invalidArg
                     (nameof role)
-                    $"Role '{RoleId.value role.Id}' has a grant with no permission pattern, or with a null resource or action."
+                    $"Role '{RoleId.value role.Id}' has a grant with no metadata or no permission pattern, or with a null resource or action in its pattern."
 
         let duplicate =
             role.Grants
@@ -853,10 +854,10 @@ module Role =
         | None -> ()
 
 /// Revokes and reinstates individual grants without removing their role. The engine never calls
-/// this interface; it reads <see cref="GrantMetadata.RevokedAt"/> from the grants that
-/// IRoleStore.GetRoleAsync returns, so an implementation must write the change into the role
-/// definitions that the engine's IRoleStore reads. InMemoryGrantStore rewrites the role in its
-/// InMemoryRoleStore.
+/// this interface; it reads <see cref="GrantMetadata.RevokedAt"/> and
+/// <see cref="GrantMetadata.RevokedBy"/> from the grants that IRoleStore.GetRoleAsync returns, so an
+/// implementation must write the change into the role definitions that the engine's IRoleStore reads.
+/// InMemoryGrantStore rewrites the role in its InMemoryRoleStore.
 type IGrantStore =
     /// Sets RevokedAt to <c>at</c> and RevokedBy to <c>revokedBy</c> on the grants in the role
     /// whose <see cref="GrantKey.forGrant"/> equals <c>grantKey</c>. A grant that is already revoked

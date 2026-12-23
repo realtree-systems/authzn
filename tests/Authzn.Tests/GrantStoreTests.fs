@@ -366,3 +366,28 @@ let ``a revocation does not carry over to another role with an equal grant`` () 
         let! decision = mayEdit host
         Assert.True decision.IsAllowed
     }
+
+[<Fact>]
+let ``revoking a grant that has only RevokedBy keeps the first revoker`` () =
+    task {
+        let role = makeRole ()
+        let first = Some(PrincipalId "first")
+        let grant = { role.Grants.Head with Metadata = { GrantMetadata.empty with RevokedBy = first } }
+        let store = InMemoryRoleStore()
+        store.Add { role with Grants = [ grant ] }
+
+        do!
+            (InMemoryGrantStore store :> IGrantStore)
+                .RevokeGrantAsync(role.Id, grantKey role, PrincipalId "second", DateTimeOffset.UnixEpoch, CancellationToken.None)
+
+        let! stored = (store :> IRoleStore).GetRoleAsync(role.Id, CancellationToken.None)
+        Assert.Equal(first, stored.Value.Grants.Head.Metadata.RevokedBy)
+    }
+
+[<Fact>]
+let ``a role with a grant that has null metadata is rejected`` () =
+    let role = makeRole ()
+    let grant = { role.Grants.Head with Metadata = Unchecked.defaultof<GrantMetadata> }
+
+    Assert.Throws<ArgumentException>(fun () -> InMemoryRoleStore().Add { role with Grants = [ grant ] })
+    |> ignore

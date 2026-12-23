@@ -134,7 +134,7 @@ var auth = new AuthorizationBuilder()
 
 ### Revoking one grant
 
-`Authorizer.RevokeGrant(role, grant, revokedBy)` revokes one grant of a role in the in-memory role store, without removing the role. A grant is named by its `PermissionGrant.Key`, a `GrantRef` computed from its permission pattern and scope. The grant's `RevokedAt` becomes the authorizer's current time and its `RevokedBy` the given principal, so a request that only this grant would allow is denied with `GrantNotActive`. A grant that is already revoked keeps its first revocation, and an unknown role or key changes nothing. `ReinstateGrant(role, grant)` clears the revocation. Both throw `InvalidOperationException` when the authorizer uses a custom `RoleStore`; such a store revokes a grant by returning it with `GrantMetadata.RevokedAt` set, and reinstates it by clearing both `RevokedAt` and `RevokedBy`. A revoked grant stays revoked when `AddRole` replaces the role, even after a version of the role without that grant, until `ReinstateGrant` is called.
+`Authorizer.RevokeGrant(role, grant, revokedBy)` revokes one grant of a role in the in-memory role store, without removing the role. A grant is named by its `PermissionGrant.Key`, a `GrantRef` computed from its permission pattern and scope. The grant's `RevokedAt` becomes the authorizer's current time and its `RevokedBy` the given principal, so a request that only this grant would allow is denied with `GrantNotActive`. A grant that is already revoked keeps its first revocation, and revoking an unknown role or key changes nothing. `ReinstateGrant(role, grant)` clears the revocation, even when the current version of the role does not hold the grant. Both throw `InvalidOperationException` when the authorizer uses a custom `RoleStore`; such a store revokes a grant by returning it with `GrantMetadata.RevokedAt` set, and reinstates it by clearing both `RevokedAt` and `RevokedBy`. A revoked grant stays revoked when `AddRole` replaces the role, even after a version of the role without that grant, until `ReinstateGrant` is called.
 
 ```csharp
 var ops = Role.Define("ops", "Operations", r => r
@@ -213,7 +213,7 @@ await auth.AuthorizeAsync("jake", "profile:edit",
 
 ## Querying visible resources
 
-`AuthorizeAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list or search endpoint asks. Three methods answer it with the same permission and scope matching as `AuthorizeAsync`. `FilterAsync` returns exactly the resources `AuthorizeAsync` would allow. `MayAnyAsync` does not evaluate ABAC conditions, and `VisibleScopeAsync` throws `NotSupportedException` when a contributing grant carries an ABAC condition so it never produces an unsound query predicate.
+`AuthorizeAsync` answers "**may** this principal do X **here**?" — a yes/no for one resource. Its dual is "**which** resources may this principal do X to?" — the question a list or search endpoint asks. Three methods answer it with the same permission and scope matching as `AuthorizeAsync`. `FilterAsync` returns exactly the resources `AuthorizeAsync` would allow. `MayAnyAsync` does not evaluate ABAC conditions, and `VisibleScopeAsync` throws `NotSupportedException` when a contributing grant carries an ABAC condition, which a query predicate cannot express.
 
 ### `FilterAsync` — which of these?
 
@@ -394,7 +394,7 @@ app.MapGet("/invoices/{id}", (string id, HttpContext http, InvoiceService invoic
 
 ## Custom persistence
 
-Derive from `RoleStore` and `AssignmentStore` - they return nullable types and `IReadOnlyList<T>`, never F# options or lists. The engine calls them for every request, possibly on several threads at once, and does not cache the results, so the overrides must be safe for concurrent calls. `GetAssignmentsForPrincipalAsync` may return revoked or expired assignments; the engine skips them. `Assignment.Create` and `ForWindow` always return an unrevoked assignment, so call `AsRevoked()` on it when the stored row is revoked. Its order decides which role an `Allowed` decision names when more than one role allows the request. `GetRoleAsync` returns `null` for an unknown role, and the engine skips that assignment. Both receive the `CancellationToken` passed to the `Authorizer` method; pass it on to your database calls.
+Derive from `RoleStore` and `AssignmentStore` - they return nullable types and `IReadOnlyList<T>`, never F# options or lists. The engine calls them for every request, possibly on several threads at once, and does not cache the results, so the overrides must be safe for concurrent calls. `GetAssignmentsForPrincipalAsync` may return revoked or expired assignments; the engine skips them. `Assignment.Create` and `ForWindow` always return an unrevoked assignment, so call `AsRevoked()` on it when the stored row is revoked. The order of the returned assignments decides which role an `Allowed` decision names when more than one role allows the request. `GetRoleAsync` returns `null` for an unknown role, and the engine skips that assignment. Both receive the `CancellationToken` passed to the `Authorizer` method; pass it on to your database calls.
 
 A store replaces the builder's in-memory store: combining `UseRoleStore` with `AddRole`, or `UseAssignmentStore` with `Assign`, `AssignForWindow` or `Revoke`, throws `InvalidOperationException` at `Build()`.
 
@@ -432,11 +432,15 @@ public sealed class DbRoleStore(IDbContextFactory<MyDbContext> contexts) : RoleS
                     Reason = g.Reason,
                     ExpiresAt = g.ExpiresAt,
                     RevokedAt = g.RevokedAt,
-                    RevokedBy = g.RevokedBy is { Length: > 0 } by ? new PrincipalRef(by) : null,
+                    // The cast matters: a bare null would convert to PrincipalRef and throw.
+                    RevokedBy = g.RevokedBy is { } by ? new PrincipalRef(by) : (PrincipalRef?)null,
                 };
 
                 // Only a row saved as unconfined is loaded as unconfined. Grant throws for an empty
                 // scope, so a row that lost its scope is not granted everywhere.
+                if (g.Everywhere && scope.Count > 0)
+                    throw new InvalidOperationException($"The grant of '{g.Permission}' is marked unconfined but has a scope.");
+
                 if (g.Everywhere)
                     role.GrantEverywhere(g.Permission, metadata);
                 else
@@ -447,7 +451,7 @@ public sealed class DbRoleStore(IDbContextFactory<MyDbContext> contexts) : RoleS
 }
 ```
 
-A condition is code, so it cannot be saved. Refuse to save a grant that has one: loaded without it, the grant would apply to every request in its scope, and a grant confined by its condition alone would apply everywhere. Record whether the grant is unconfined in a column of its own, so an empty scope is never read as "everywhere":
+A condition is code, so it cannot be saved. Refuse to save a grant that has one: loaded without it, the grant would apply to every request in its scope, and a grant confined by its condition alone would apply everywhere. Record whether the grant is unconfined in a column of its own, so an empty scope is never read as "everywhere". If your table has no such column yet, set it only on the rows you have checked are meant to be unconfined; a row with an empty scope and no mark makes the role fail to load:
 
 ```csharp
 public static GrantRow ToRow(PermissionGrant grant)

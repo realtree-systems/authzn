@@ -68,8 +68,8 @@ type InMemoryRoleStore() =
 
             store { role with Grants = grants })
 
-    /// Sets RevokedAt and RevokedBy on the grant of the role with this key, unless its RevokedAt is
-    /// already set. Holds the write lock from the read to the write, so a concurrent change cannot
+    /// Sets RevokedAt and RevokedBy on the grant of the role with this key, unless it is already
+    /// revoked. Holds the write lock from the read to the write, so a concurrent change cannot
     /// be lost. Does nothing when the role or the key is not found.
     member internal _.RevokeGrant(id: RoleId, key: GrantKey, revokedBy: PrincipalId, at: DateTimeOffset) =
         lock sync (fun () ->
@@ -77,9 +77,9 @@ type InMemoryRoleStore() =
             | Some role ->
                 role
                 |> mapGrant key (fun m ->
-                    match m.RevokedAt with
-                    | Some _ -> m
-                    | None ->
+                    if isRevoked m then
+                        m
+                    else
                         { m with
                             RevokedAt = Some at
                             RevokedBy = Some revokedBy })
@@ -165,8 +165,9 @@ type InMemoryAssignmentStore() =
 /// IGrantStore over an InMemoryRoleStore. RevokeGrantAsync and ReinstateGrantAsync replace the role
 /// in roleStore with a copy in which every grant whose GrantKey.forGrant equals the key has
 /// RevokedAt and RevokedBy set or cleared, under the role store's write lock, so concurrent calls
-/// on grants of one role do not lose each other's changes. An unknown role or key leaves the store
-/// unchanged, and a grant that is already revoked keeps its RevokedAt and RevokedBy.
+/// on grants of one role do not lose each other's changes. Reinstating also clears the revocation of
+/// a grant that the current version of the role does not hold. Otherwise an unknown role or key leaves
+/// the store unchanged, and a grant that is already revoked keeps its RevokedAt and RevokedBy.
 type InMemoryGrantStore(roleStore: InMemoryRoleStore) =
 
     member internal _.Revoke(roleId: RoleId, grantKey: GrantKey, revokedBy: PrincipalId, at: DateTimeOffset) =
